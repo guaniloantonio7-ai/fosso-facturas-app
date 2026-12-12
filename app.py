@@ -4,7 +4,11 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from lector_comprobante import MODELOS_CANDIDATOS, extraer_datos_factura
+from lector_comprobante import (
+    MODELOS_CANDIDATOS,
+    asignar_centro_costo_y_rubro,
+    extraer_datos_factura,
+)
 from mapeador_excel import (
     COLUMNAS_PRESUPUESTO,
     agrupar_por_semana,
@@ -99,16 +103,15 @@ st.header("CONTROL DE GASTOS MENSUALES — INSUMOS LOGÍSTICA")
 tab_scan, tab_pc = st.tabs(["1️⃣ Escanear 1 Factura", "2️⃣ Ver en PC y Copiar para Excel"])
 
 with tab_scan:
-    c1, c2, c3, c4 = st.columns([1, 1.3, 1.3, 1.5])
-    sem_manual = c1.text_input("SEMANA *", value="49").strip()
-    fundo_manual = c2.text_input("FUNDO *", value="").strip()
-    cc_manual = c3.text_input("Centro de Costo *", value="").strip()
-    rubro_manual = c4.text_input("Rubro *", value="").strip()
-
-    if st.button("🆕 Nueva factura (liberar espacio)"):
-        st.session_state.df_ultima_factura = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
-        st.session_state.uploader_seq += 1
-        st.rerun()
+    c_sem, c_fundo, c_btn = st.columns([1.2, 2.0, 1.3])
+    sem_manual = c_sem.text_input("SEMANA (manual) *", value="49").strip()
+    fundo_manual = c_fundo.text_input("FUNDO (manual) *", value="").strip()
+    with c_btn:
+        st.write("")
+        if st.button("🆕 Nueva factura (liberar espacio)", use_container_width=True):
+            st.session_state.df_ultima_factura = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
+            st.session_state.uploader_seq += 1
+            st.rerun()
 
     foto = st.file_uploader(
         "Sube la foto de la factura (una factura a la vez)",
@@ -121,9 +124,9 @@ with tab_scan:
         if not api_key:
             st.error("Falta la API Key de Gemini.")
         elif not sem_manual:
-            st.warning("Coloca la SEMANA.")
+            st.warning("Coloca la SEMANA de manera manual.")
         elif not fundo_manual:
-            st.warning("Coloca el FUNDO.")
+            st.warning("Coloca el FUNDO de manera manual.")
         else:
             res = extraer_datos_factura(
                 api_key=api_key,
@@ -137,6 +140,7 @@ with tab_scan:
 
             filas_factura = []
             for it in res.get("items", []) or []:
+                desc_item = it.get("descripcion", "")
                 cant = float(it.get("cantidad", 0) or 0)
                 pu_orig = float(it.get("precio_unitario_original", 0) or 0)
                 desc = float(it.get("descuento_total_linea", 0) or 0)
@@ -154,12 +158,13 @@ with tab_scan:
                     else round(total_calc / 1.18, 2)
                 )
                 obs_descuento = f"Dscto {desc:.2f}" if desc > 0 else ""
+                cc_auto, rubro_auto = asignar_centro_costo_y_rubro(fundo_manual, desc_item)
 
                 filas_factura.append(
                     {
                         "SEMANA": sem_manual,
                         "Fecha": fecha_doc,
-                        "Ítem / Descripción": it.get("descripcion", ""),
+                        "Ítem / Descripción": desc_item,
                         "Unidad de Medida": it.get("unidad", "und"),
                         "Cantidad": cant,
                         "Precio Unitario (S/)": pu_neto,
@@ -167,9 +172,9 @@ with tab_scan:
                         "Método de Pago": def_pago,
                         "N° Factura / Comprobante": comp_num,
                         "Proveedor": prov,
-                        "Centro de Costo": cc_manual,
+                        "Centro de Costo": cc_auto,
                         "Clasificación para EERR": def_eerr,
-                        "Rubro": rubro_manual,
+                        "Rubro": rubro_auto,
                         "Tratamiento IGV": tratamiento_item,
                         "Monto EERR sin IGV (S/)": sin_igv_calc,
                         "Afecto a Detracción": def_detr,
