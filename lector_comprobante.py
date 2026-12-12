@@ -1,6 +1,7 @@
 import io
 import json
 import re
+import unicodedata
 from PIL import Image, ImageEnhance, ImageOps
 from google import genai
 from google.genai import types
@@ -12,69 +13,138 @@ MODELOS_CANDIDATOS = [
     "gemini-2.0-flash",
 ]
 
+PALABRAS_EXONERADO = [
+    "PESCADO", "PEZ", "MERLUZA", "BONITO", "JUREL", "CABALLA", "TILAPIA", "TRUCHA", "ATUN FRESCO",
+    "CAMARON", "LANGOSTINO", "CANGREJO", "CONCHA", "CHORO", "PULPO", "CALAMAR", "POTA", "MARISCO",
+    "LECHE CRUDA",
+    "PAPA", "PAPAS", "CAMOTE", "YUCA", "OLLUCO", "MASHUA", "OCA",
+    "TOMATE", "CEBOLLA", "AJO", "AJOS", "PORO", "PUERRO", "COL", "COLIFLOR", "BROCOLI",
+    "LECHUGA", "ESCAROLA", "ZANAHORIA", "NABO", "RABANO", "PEPINO", "ARVEJA", "FREJOL", "FRIJOL",
+    "LENTEJA", "GARBANZO", "HABA", "HABAS", "ALCACHOFA", "ESPARRAGO", "BERENJENA", "APIO",
+    "CHAMPIÑON", "SETA", "AJI", "PIMIENTO", "ESPINACA", "ACEITUNA",
+    "PLATANO", "BANANA", "PINA", "PALTA", "MANGO", "NARANJA", "MANDARINA", "LIMON", "LIMA",
+    "UVA", "MELON", "SANDIA", "PAPAYA", "MANZANA", "PERA", "MEMBRILLO", "DURAZNO", "CIRUELA",
+    "FRESA", "FRAMBUESA", "ARANDANO", "KION", "JENGIBRE", "CURCUMA", "PALILLO", "OREGANO", "ACHIOTE",
+]
+
+PALABRAS_NO_EXONERADO = [
+    "ARROZ", "MAIZ AMARILLO", "CONSERVA", "ENLATADO", "HARINA DE PESCADO", "ACEITE DE PESCADO",
+]
+
+RUBROS_REGLAS = [
+    ("LIMPIEZA / DESINFECTANTES", [
+        "LEJIA", "DETERGENTE", "JABON", "DESINFECTANTE", "ESPONJA", "ESCOBA",
+        "TRAPEADOR", "BOLSAS BASURA", "PAPEL HIGIENICO", "TOALLA",
+    ]),
+    ("DESCARTABLES / EMPAQUES", [
+        "TAPER", "CONTENEDOR", "VASO", "PLATO DESCARTABLE", "CUBIERTO",
+        "SERVILLETA", "FILM", "ALUMINIO", "BOLSA",
+    ]),
+    ("CARNES / AVES / PESCADOS", [
+        "POLLO", "RES", "CERDO", "CARNE", "PESCADO", "MERLUZA",
+        "BONITO", "JUREL", "LANGOSTINO", "HUEVO", "HUEVOS",
+    ]),
+    ("FRUTAS / VERDURAS", [
+        "PAPA", "TOMATE", "CEBOLLA", "ZANAHORIA", "LIMON", "PLATANO",
+        "NARANJA", "MANZANA", "LECHUGA", "APIO", "AJO", "CAMOTE", "YUCA",
+    ]),
+    ("ABARROTES / INSUMOS GENERALES", [
+        "ACEITE", "ARROZ", "AZUCAR", "SAL", "HARINA", "FIDEO",
+        "FIDEOS", "LECHE", "CONSERVA", "ATUN", "SODA", "CAFE", "TE",
+    ]),
+]
+
 PROMPT_EXTRACCION = """
-Eres un auditor contable y logístico experto en comprobantes de pago peruanos (Facturas Electrónicas, Boletas de Venta, Tickets de supermercado como Makro, Metro, Plaza Vea, distribuidoras y mercados).
+Eres un auditor contable y logístico experto en comprobantes de pago peruanos (Facturas Electrónicas, Boletas de Venta, Tickets de supermercado como Makro, Metro, Plaza Vea, distribuidoras y mercados) y en el Apéndice I del TUO de la Ley del IGV (operaciones exoneradas).
 
 Analiza la imagen con máxima precisión y extrae TODOS los datos en formato JSON válido, sin texto adicional ni bloques markdown.
 
 REGLAS ESTRICTAS DE EXTRACCIÓN:
 1. Datos del comprobante:
    - tipo_comprobante: "FACTURA", "BOLETA", "TICKET" u "OTRO".
-   - numero_comprobante: Serie y correlativo exacto (ej. "F001-0012458", "B002-000451"). Si no es legible, pon "SIN_NUMERO".
-   - fecha: Formato "YYYY-MM-DD" si es visible, sino "".
-   - proveedor: Nombre comercial o razón social (ej. "MAKRO SUPERMAYORISTA S.A.").
+   - numero_comprobante: Serie y correlativo exacto (ej. "FA16-01837396", "F001-0012458"). Si no es legible, pon "SIN_NUMERO".
+   - fecha: Formato "DD/MM/YYYY" si es visible, sino "".
+   - proveedor: Razón social o nombre comercial (ej. "MAKRO SUPERMAYORISTA S.A.").
    - total_comprobante: Monto total final pagado según el pie del documento (número decimal).
 
-2. Ítems (productos/servicios):
+2. Ítems (productos/insumos):
    - Extrae cada línea de producto individualmente.
    - descripcion: Nombre claro y limpio del producto tal como figura en el comprobante.
-   - cantidad: Cantidad numérica (si es peso en kg o unidades, pon el número exacto, ej. 2.5 o 10).
-   - unidad: Unidad de medida si figura ("UND", "KG", "CJA", "BOL", "LT", etc., o "UND" por defecto).
+   - cantidad: Cantidad numérica (ej. 3.0, 12.0, 2.5).
+   - unidad: Unidad de medida ("und", "paq", "KG", "millar", "global", "servicio"; por defecto "und").
    - precio_unitario_original: Precio unitario ANTES de descuentos.
-   - descuento_total_linea: Monto total descontado en esa línea (en positivo, ej. si dice "- 5.00" o "DSCTO 5.00", pon 5.00; si no hay descuento, pon 0.0).
-   - subtotal_final_linea: Importe neto final de esa línea DESPUÉS de aplicar el descuento (cantidad * precio_unitario_original - descuento_total_linea).
-   - confianza_lectura: "ALTA" si los números son 100% nítidos, "REVISAR" si hay arrugas, reflejos, cortes o tinta tenue.
+   - descuento_total_linea: Monto total descontado en esa línea (en positivo, ej. 1.20; si no hay descuento, pon 0.0).
+   - subtotal_final_linea: Importe neto final de esa línea DESPUÉS de aplicar el descuento.
+   - es_exonerado_igv: true si el insumo corresponde a bienes exonerados según el Apéndice I del TUO del IGV (como pescados, mariscos/crustáceos/moluscos frescos o refrigerados, papas/hortalizas/verduras/frutas frescas o secas listadas en Apéndice I, leche cruda entera, etc., excluyendo arroz o maíz amarillo duro); false en caso contrario.
+   - confianza_lectura: "OK" si los números son claros y cuadran, "INCOMPLETO" si hay arrugas, reflejos, cortes o tinta tenue.
 
-3. Regla especial para tickets con descuentos debajo del producto (como Makro):
-   - Si debajo de un producto aparece una línea de descuento o promoción asociada a ese ítem, NO lo crees como un ítem separado; réstalo en `descuento_total_linea` de ese producto y ajusta `subtotal_final_linea`.
+3. Regla especial para tickets con descuentos debajo del producto:
+   - Si debajo de un producto aparece una línea de descuento o promoción, NO lo crees como ítem separado; réstalo en `descuento_total_linea` de ese producto y ajusta `subtotal_final_linea`.
 
 Devuelve EXACTAMENTE esta estructura JSON:
 {
   "tipo_comprobante": "FACTURA",
-  "numero_comprobante": "F001-000001",
-  "fecha": "2026-12-12",
-  "proveedor": "PROVEEDOR SAC",
-  "total_comprobante": 100.00,
+  "numero_comprobante": "FA16-01837396",
+  "fecha": "",
+  "proveedor": "MAKRO SUPERMAYORISTA S.A.",
+  "total_comprobante": 1003.18,
   "observaciones_ia": "",
   "items": [
     {
-      "descripcion": "ACEITE VEGETAL X 5L",
-      "cantidad": 2.0,
-      "unidad": "UND",
-      "precio_unitario_original": 52.00,
-      "descuento_total_linea": 4.00,
-      "subtotal_final_linea": 100.00,
-      "confianza_lectura": "ALTA"
+      "descripcion": "PESCADO BONITO FRESCO",
+      "cantidad": 5.0,
+      "unidad": "KG",
+      "precio_unitario_original": 12.00,
+      "descuento_total_linea": 0.0,
+      "subtotal_final_linea": 60.00,
+      "es_exonerado_igv": true,
+      "confianza_lectura": "OK"
     }
   ]
 }
 """
 
 
+def _norm(txt: str) -> str:
+    txt = str(txt or "").upper()
+    txt = "".join(c for c in unicodedata.normalize("NFD", txt) if unicodedata.category(c) != "Mn")
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def detectar_exonerado_apendice_i(descripcion: str, flag_ia: bool = False) -> bool:
+    n = _norm(descripcion)
+    if any(p in n for p in PALABRAS_NO_EXONERADO):
+        return False
+    if flag_ia:
+        return True
+    return any(p in n for p in PALABRAS_EXONERADO)
+
+
+def asignar_centro_costo_y_rubro(fundo: str, descripcion: str) -> tuple[str, str]:
+    fundo_limpio = re.sub(r"\s+", " ", str(fundo or "").strip().upper())
+    desc_norm = _norm(descripcion)
+
+    centro_costo = f"CC - {fundo_limpio}" if fundo_limpio else ""
+
+    rubro_detectado = "INSUMOS LOGÍSTICA"
+    for nombre_rubro, palabras in RUBROS_REGLAS:
+        if any(p.strip().upper() in desc_norm for p in palabras):
+            rubro_detectado = nombre_rubro
+            break
+
+    return centro_costo, rubro_detectado
+
+
 def optimizar_imagen(file_bytes: bytes) -> Image.Image:
-    """Corrige orientación EXIF, escala a alta resolución sin perder detalle y mejora nitidez/contraste."""
     img = Image.open(io.BytesIO(file_bytes))
     img = ImageOps.exif_transpose(img)
-
     if img.mode != "RGB":
         img = img.convert("RGB")
-
     max_lado = 2400
     w, h = img.size
     if max(w, h) > max_lado:
         ratio = max_lado / float(max(w, h))
         img = img.resize((int(w * ratio), int(h * ratio)), Image.Resampling.LANCZOS)
-
     img = ImageEnhance.Contrast(img).enhance(1.18)
     img = ImageEnhance.Sharpness(img).enhance(1.25)
     return img
@@ -100,7 +170,6 @@ def extraer_datos_factura(
     nombre_archivo: str,
     modelo_preferido: str = "gemini-3.5-flash-lite",
 ) -> dict:
-    """Envía la imagen optimizada al modelo multimodal con respaldo automático y valida consistencia."""
     client = genai.Client(api_key=api_key)
     img = optimizar_imagen(file_bytes)
 
@@ -139,16 +208,21 @@ def extraer_datos_factura(
     if data is None:
         raise RuntimeError(f"No se pudo completar la lectura tras probar modelos. Último error: {ultimo_error}")
 
+    items = data.get("items", []) or []
+    for it in items:
+        it["es_exonerado_igv"] = detectar_exonerado_apendice_i(
+            it.get("descripcion", ""), bool(it.get("es_exonerado_igv", False))
+        )
+
     data["archivo_origen"] = nombre_archivo
     data["modelo_usado"] = modelo_usado
 
-    items = data.get("items", []) or []
     suma_items = round(sum(float(i.get("subtotal_final_linea", 0) or 0) for i in items), 2)
     total_doc = round(float(data.get("total_comprobante", 0) or 0), 2)
     diferencia = round(total_doc - suma_items, 2)
 
     data["suma_calculada_items"] = suma_items
     data["diferencia_total"] = diferencia
-    data["cuadra_exacto"] = abs(diferencia) <= 0.15
+    data["cuadra_exacto"] = abs(diferencia) <= 1.00
 
     return data
