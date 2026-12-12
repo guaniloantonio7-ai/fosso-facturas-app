@@ -1,8 +1,16 @@
 import io
 import json
+import re
 from PIL import Image, ImageEnhance, ImageOps
 from google import genai
 from google.genai import types
+
+MODELOS_CANDIDATOS = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+]
 
 PROMPT_EXTRACCION = """
 Eres un auditor contable y logístico experto en comprobantes de pago peruanos (Facturas Electrónicas, Boletas de Venta, Tickets de supermercado como Makro, Metro, Plaza Vea, distribuidoras y mercados).
@@ -61,21 +69,38 @@ def optimizar_imagen(file_bytes: bytes) -> Image.Image:
     if img.mode != "RGB":
         img = img.convert("RGB")
 
-    # Mantener alta resolución (hasta 2400px en el lado mayor para leer letras pequeñas de tickets)
     max_lado = 2400
     w, h = img.size
     if max(w, h) > max_lado:
         ratio = max_lado / float(max(w, h))
         img = img.resize((int(w * ratio), int(h * ratio)), Image.Resampling.LANCZOS)
 
-    # Mejora sutil de contraste y nitidez para tickets térmicos tenues
     img = ImageEnhance.Contrast(img).enhance(1.18)
     img = ImageEnhance.Sharpness(img).enhance(1.25)
     return img
 
 
-def extraer_datos_factura(api_key: str, file_bytes: bytes, nombre_archivo: str) -> dict:
-    """Envía la imagen optimizada al modelo multimodal y valida consistencia matemática."""
+def _parsear_json_seguro(texto: str) -> dict:
+    limpio = (texto or "").strip()
+    if limpio.startswith("```"):
+        limpio = re.sub(r"^```(?:json)?\s*", "", limpio, flags=re.IGNORECASE)
+        limpio = re.sub(r"\s*```$", "", limpio)
+    try:
+        return json.loads(limpio)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", limpio, flags=re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
+def extraer_datos_factura(
+    api_key: str,
+    file_bytes: bytes,
+    nombre_archivo: str,
+    modelo_preferido: str = "gemini-3.5-flash-lite",
+) -> dict:
+    """Envía la imagen optimizada al modelo multimodal con respaldo automático y valida consistencia."""
     client = genai.Client(api_key=api_key)
     img = optimizar_imagen(file_bytes)
 
@@ -83,23 +108,41 @@ def extraer_datos_factura(api_key: str, file_bytes: bytes, nombre_archivo: str) 
     img.save(buffer, format="JPEG", quality=95)
     img_bytes_opt = buffer.getvalue()
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
-            types.Part.from_bytes(data=img_bytes_opt, mime_type="image/jpeg"),
-            PROMPT_EXTRACCION,
-        ],
-        config=types.GenerateContentConfig(
-            temperature=0.0,
-            response_mime_type="application/json",
-        ),
-    )
+    orden_modelos = [modelo_preferido] + [m for m in MODELOS_CANDIDATOS if m != modelo_preferido]
+    ultimo_error = None
+    data = None
+    modelo_usado = modelo_preferido
 
-    data = json.loads(response.text)
+    for modelo_actual in orden_modelos:
+        try:
+            response = client.models.generate_content(
+                model=modelo_actual,
+                contents=[
+                    types.Part.from_bytes(data=img_bytes_opt, mime_type="image/jpeg"),
+                    PROMPT_EXTRACCION,
+                ],
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                ),
+            )
+            data = _parsear_json_seguro(response.text)
+            modelo_usado = modelo_actual
+            break
+        except Exception as exc:
+            ultimo_error = exc
+            msg = str(exc)
+            if any(code in msg for code in ("404", "429", "503", "UNAVAILABLE", "NOT_FOUND")):
+                continue
+            raise
+
+    if data is None:
+        raise RuntimeError(f"No se pudo completar la lectura tras probar modelos. Último error: {ultimo_error}")
+
     data["archivo_origen"] = nombre_archivo
+    data["modelo_usado"] = modelo_usado
 
-    # Validación matemática interna
-    items = data.get("items", [])
+    items = data.get("items", []) or []
     suma_items = round(sum(float(i.get("subtotal_final_linea", 0) or 0) for i in items), 2)
     total_doc = round(float(data.get("total_comprobante", 0) or 0), 2)
     diferencia = round(total_doc - suma_items, 2)
