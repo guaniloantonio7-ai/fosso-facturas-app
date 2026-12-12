@@ -1,12 +1,10 @@
 import io
-import json
-import os
 import re
 import unicodedata
 import pandas as pd
 
 COLUMNAS_PRESUPUESTO = [
-    "SEM",
+    "SEMANA",
     "Fecha",
     "Ítem / Descripción",
     "Unidad de Medida",
@@ -30,8 +28,6 @@ COLUMNAS_PRESUPUESTO = [
     "Estado del registro",
 ]
 
-RUTA_BANDEJA_COMPARTIDA = os.path.join(os.path.dirname(__file__), "bandeja_compartida.json")
-
 
 def normalizar_texto(texto: str) -> str:
     if texto is None:
@@ -49,9 +45,9 @@ def _formula_total(fila: int) -> str:
 
 def _formula_sin_igv(fila: int, tratamiento_igv: str) -> str:
     trat = normalizar_texto(tratamiento_igv)
-    if "SIN CREDITO" in trat or "INAFECT" in trat or "EXONER" in trat:
+    if "EXONER" in trat or "SIN CREDITO" in trat or "INAFECT" in trat:
         return f"=G{fila}"
-    return f"=G{fila}/1.18"
+    return f"=G{fila}/1,18"
 
 
 def _formula_neto_pagar(fila: int) -> str:
@@ -67,11 +63,14 @@ def _clave_orden_semana(valor_sem) -> tuple:
 
 
 def agrupar_por_semana(df: pd.DataFrame) -> pd.DataFrame:
-    """Agrupa por SEM manteniendo el orden de llegada debajo de lo anterior de esa semana."""
+    """Agrupa por SEMANA (ej. 49 antes de 50) manteniendo el orden dentro de cada semana."""
     if df.empty:
         return pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
 
     out = df.copy()
+    if "SEMANA" not in out.columns and "SEM" in out.columns:
+        out["SEMANA"] = out["SEM"]
+
     for col in COLUMNAS_PRESUPUESTO:
         if col not in out.columns:
             out[col] = ""
@@ -82,7 +81,7 @@ def agrupar_por_semana(df: pd.DataFrame) -> pd.DataFrame:
         out["Importe Detracción (S/)"], errors="coerce"
     ).fillna(0.0)
 
-    out["_sem_key"] = out["SEM"].apply(_clave_orden_semana)
+    out["_sem_key"] = out["SEMANA"].apply(_clave_orden_semana)
     out["_orden_llegada"] = range(len(out))
     out = out.sort_values(by=["_sem_key", "_orden_llegada"], kind="mergesort").drop(
         columns=["_sem_key", "_orden_llegada"]
@@ -95,7 +94,6 @@ def construir_tabla_copiar_pegar(
     fila_inicial_excel: int = 9,
     incluir_formulas: bool = True,
 ) -> pd.DataFrame:
-    """Construye la tabla con fórmulas o valores exactos lista para copiar y pegar."""
     df_sem = agrupar_por_semana(df)
     if df_sem.empty:
         return pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
@@ -117,14 +115,14 @@ def construir_tabla_copiar_pegar(
             val_total = neto_linea
             val_sin_igv = (
                 neto_linea
-                if any(k in normalizar_texto(trat_igv) for k in ("SIN CREDITO", "INAFECT", "EXONER"))
+                if any(k in normalizar_texto(trat_igv) for k in ("EXONER", "SIN CREDITO", "INAFECT"))
                 else round(neto_linea / 1.18, 2)
             )
             val_neto = round(neto_linea - detr, 2)
 
         filas.append(
             {
-                "SEM": str(row["SEM"]),
+                "SEMANA": str(row["SEMANA"]),
                 "Fecha": row["Fecha"],
                 "Ítem / Descripción": row["Ítem / Descripción"],
                 "Unidad de Medida": row["Unidad de Medida"],
@@ -153,38 +151,8 @@ def construir_tabla_copiar_pegar(
 
 
 def dataframe_a_tsv_copiar(df_tabla: pd.DataFrame, incluir_encabezados: bool = False) -> str:
-    """Convierte la tabla a texto separado por tabulaciones para pegar directo en columnas de Excel."""
     if df_tabla.empty:
         return ""
     buf = io.StringIO()
     df_tabla.to_csv(buf, sep="\t", index=False, header=incluir_encabezados)
     return buf.getvalue()
-
-
-def guardar_en_bandeja_compartida(df: pd.DataFrame) -> int:
-    """Agrega las filas actuales a la bandeja compartida local para verlas en la PC."""
-    actuales = cargar_bandeja_compartida()
-    comb = pd.concat([actuales, agrupar_por_semana(df)], ignore_index=True)
-    comb = agrupar_por_semana(comb)
-    with open(RUTA_BANDEJA_COMPARTIDA, "w", encoding="utf-8") as f:
-        json.dump(comb.to_dict(orient="records"), f, ensure_ascii=False)
-    return len(df)
-
-
-def cargar_bandeja_compartida() -> pd.DataFrame:
-    """Lee las filas enviadas a la bandeja compartida."""
-    if not os.path.exists(RUTA_BANDEJA_COMPARTIDA):
-        return pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
-    try:
-        with open(RUTA_BANDEJA_COMPARTIDA, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not data:
-            return pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
-        return agrupar_por_semana(pd.DataFrame(data))
-    except Exception:
-        return pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
-
-
-def limpiar_bandeja_compartida() -> None:
-    if os.path.exists(RUTA_BANDEJA_COMPARTIDA):
-        os.remove(RUTA_BANDEJA_COMPARTIDA)
