@@ -63,7 +63,6 @@ def _clave_orden_semana(valor_sem) -> tuple:
 
 
 def agrupar_por_semana(df: pd.DataFrame) -> pd.DataFrame:
-    """Agrupa por SEMANA (ej. 49 antes de 50) manteniendo el orden dentro de cada semana."""
     if df.empty:
         return pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
 
