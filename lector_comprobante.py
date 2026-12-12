@@ -32,16 +32,25 @@ RUBROS_PERMITIDOS = [
     "Verduras y frutas",
 ]
 
+PALABRAS_NO_FRUTA_VERDURA = [
+    "COCA COLA", "GASEOSA", "BEBIDA", "REFRESCO", "JUGO", "NECTAR", "AGUA", "CERVEZA",
+    "DONA GUSTA", "DOÑA GUSTA", "SAZONADOR", "CALDO", "CUBITO", "CONCENTRADO", "SALSA",
+    "MAYONESA", "MOSTAZA", "KETCHUP", "SILLAO", "VINAGRE", "ACEITE", "CONSERVA", "ATUN",
+    "GALLETA", "CHOCOLATE", "CARAMELO", "DULCE", "GOLOSINA", "SNACK", "CAFE", "TE", "COCOA",
+    "LECHE", "YOGURT", "QUESO", "MANTEQUILLA", "MARGARINA", "HUEVO", "HUEVOS",
+    "POLLO", "GALLINA", "PAVO", "CERDO", "RES", "CARNE", "PESCADO",
+    "LEJIA", "DETERGENTE", "JABON", "SHAMPOO", "PAPEL", "TOALLA", "BOLSA", "TAPER",
+]
+
 PALABRAS_FRUTAS_VERDURAS = [
     "PAPA", "PAPAS", "CAMOTE", "YUCA", "OLLUCO", "MASHUA", "OCA",
     "TOMATE", "CEBOLLA", "AJO", "AJOS", "PORO", "PUERRO", "COL", "COLIFLOR", "BROCOLI",
     "LECHUGA", "ESCAROLA", "ZANAHORIA", "NABO", "RABANO", "PEPINO", "ARVEJA", "FREJOL", "FRIJOL",
     "LENTEJA", "GARBANZO", "HABA", "HABAS", "ALCACHOFA", "ESPARRAGO", "BERENJENA", "APIO",
-    "CHAMPIÑON", "SETA", "AJI", "PIMIENTO", "ESPINACA", "ACEITUNA",
+    "CHAMPIÑON", "SETA", "PIMIENTO", "ESPINACA", "ACEITUNA",
     "PLATANO", "BANANA", "PINA", "PIÑA", "PALTA", "MANGO", "NARANJA", "MANDARINA", "LIMON", "LIMA",
     "UVA", "MELON", "SANDIA", "PAPAYA", "MANZANA", "PERA", "MEMBRILLO", "DURAZNO", "CIRUELA",
     "FRESA", "FRAMBUESA", "ARANDANO", "KION", "JENGIBRE", "CURCUMA", "PALILLO", "OREGANO",
-    "FRUTA", "FRUTAS", "VERDURA", "VERDURAS", "HORTALIZA", "HORTALIZAS",
 ]
 
 RUBROS_REGLAS = [
@@ -98,7 +107,7 @@ REGLAS ESTRICTAS DE EXTRACCIÓN:
    - subtotal_final_linea: Importe neto final de esa línea DESPUÉS de aplicar el descuento.
    - rubro_sugerido: Analiza el insumo y elige EXCLUSIVAMENTE uno de estos rubros exactos:
      "Aceite", "Alimentos tercerizados", "Cárnicos aves", "Delivery", "Embutidos y quesos", "EPPs y Uniformes", "Gas de cocina", "Gastos para festividad", "Insumos menores", "Kiosko", "Panadería", "Plásticos / Envases", "Productos de Limpieza", "Servicios por terceros", "Utensilios de cocina", "Verduras y frutas".
-   - es_fruta_o_verdura: true ÚNICAMENTE si el insumo es una fruta o verdura/hortaliza (ningún otro insumo más: ni carnes, ni pescados, ni abarrotes, ni lácteos, ni limpieza). Si no es fruta ni verdura, pon false.
+   - es_fruta_o_verdura: true ÚNICAMENTE si el insumo es una fruta o verdura/hortaliza (ningún otro insumo más: ni carnes, ni pescados, ni abarrotes, ni lácteos, ni limpieza, ni gaseosas, ni sazonadores). Si no es fruta ni verdura, pon false.
    - confianza_lectura: "OK" si los números son claros y cuadran, "INCOMPLETO" si hay arrugas, reflejos, cortes o tinta tenue.
 
 3. Regla especial para tickets con descuentos debajo del producto:
@@ -135,6 +144,13 @@ def _norm(txt: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
+def _es_palabra_o_frase(texto_norm: str, termino: str) -> bool:
+    t = _norm(termino)
+    if not t:
+        return False
+    return bool(re.search(rf"(?<![A-Z0-9]){re.escape(t)}(?![A-Z0-9])", texto_norm))
+
+
 def _validar_rubro_permitido(rubro_ia: str) -> str:
     if not rubro_ia:
         return ""
@@ -147,12 +163,20 @@ def _validar_rubro_permitido(rubro_ia: str) -> str:
 
 def detectar_exonerado_fruta_verdura(descripcion: str, rubro_ia: str = "", flag_ia: bool = False) -> bool:
     """Solo frutas y verduras se consideran exoneradas de IGV."""
-    if _norm(rubro_ia) == _norm("Verduras y frutas"):
-        return True
     n = _norm(descripcion)
-    if any(p in n for p in PALABRAS_FRUTAS_VERDURAS):
+    if not n:
+        return False
+
+    if any(_es_palabra_o_frase(n, p) for p in PALABRAS_NO_FRUTA_VERDURA):
+        return False
+
+    if _es_palabra_o_frase(n, "AJI") and "DONA GUSTA" not in n and "DOÑA GUSTA" not in n:
         return True
-    return bool(flag_ia)
+
+    if any(_es_palabra_o_frase(n, p) for p in PALABRAS_FRUTAS_VERDURAS):
+        return True
+
+    return False
 
 
 def asignar_centro_costo_y_rubro(fundo: str, descripcion: str, rubro_ia: str = "") -> tuple[str, str]:
@@ -166,7 +190,7 @@ def asignar_centro_costo_y_rubro(fundo: str, descripcion: str, rubro_ia: str = "
     desc_norm = _norm(descripcion)
     rubro_detectado = "Insumos menores"
     for nombre_rubro, palabras in RUBROS_REGLAS:
-        if any(p.strip().upper() in desc_norm for p in palabras):
+        if any(_es_palabra_o_frase(desc_norm, p) for p in palabras):
             rubro_detectado = nombre_rubro
             break
 
