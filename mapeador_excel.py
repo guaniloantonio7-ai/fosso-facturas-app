@@ -25,7 +25,6 @@ def consolidar_items(df: pd.DataFrame, agrupar_repetidos: bool = True) -> pd.Dat
     for col in ["Cantidad", "P. Unit. Orig.", "Descuento", "Total Final"]:
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
 
-    # Recalcular Total Final si Cantidad o P. Unit. fueron editados manualmente
     calculado = (df["Cantidad"] * df["P. Unit. Orig."] - df["Descuento"]).round(2)
     df["Total Final"] = calculado
 
@@ -76,9 +75,8 @@ def generar_excel_descargable(df: pd.DataFrame, operacion: str, semana: str) -> 
     """Crea un archivo Excel profesional con formato corporativo y resumen por comprobante."""
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = f"{semana}"[:31]
+    ws.title = f"{semana}"[:31] or "COMPROBANTES"
 
-    # Estilos
     fill_header = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
     font_header = Font(color="FFFFFF", bold=True, size=11)
     thin = Side(border_style="thin", color="D9D9D9")
@@ -108,7 +106,7 @@ def generar_excel_descargable(df: pd.DataFrame, operacion: str, semana: str) -> 
         cell.alignment = Alignment(horizontal="center", vertical="center")
         cell.border = border
 
-    for r_idx, row in df.iterrows():
+    for r_idx, (_, row) in enumerate(df.iterrows()):
         excel_row = fila_inicio + 1 + r_idx
         for c_idx, col_name in enumerate(columnas, start=1):
             val = row.get(col_name, "")
@@ -118,7 +116,6 @@ def generar_excel_descargable(df: pd.DataFrame, operacion: str, semana: str) -> 
                 cell.number_format = "#,##0.00"
                 cell.alignment = Alignment(horizontal="right")
 
-    # Fila de Totales
     fila_total = fila_inicio + 1 + len(df)
     ws.cell(row=fila_total, column=4, value="TOTAL GENERAL").font = Font(bold=True)
     for col_idx, letter in [(6, "F"), (8, "H"), (9, "I")]:
@@ -130,7 +127,6 @@ def generar_excel_descargable(df: pd.DataFrame, operacion: str, semana: str) -> 
         c.font = Font(bold=True)
         c.number_format = "#,##0.00"
 
-    # Ajuste de ancho de columnas
     anchos = [18, 13, 24, 38, 10, 12, 15, 14, 15, 25]
     for i, ancho in enumerate(anchos, start=1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = ancho
@@ -203,7 +199,6 @@ def inyectar_en_plantilla_variable(
     col_obs = mapeo_columnas.get("observacion")
     col_und = mapeo_columnas.get("unidad")
 
-    # Índice de productos existentes si se elige actualizar por coincidencia
     indice_existentes = {}
     if col_desc:
         for r in range(fila_encabezado + 1, ws.max_row + 1):
@@ -211,7 +206,6 @@ def inyectar_en_plantilla_variable(
             if nombre_celda and "TOTAL" not in nombre_celda:
                 indice_existentes[nombre_celda] = r
 
-    # Determinar fila libre al final de los datos
     ultima_fila_con_datos = fila_encabezado
     col_ref = col_desc or col_tot or 1
     for r in range(fila_encabezado + 1, ws.max_row + 1):
@@ -223,8 +217,6 @@ def inyectar_en_plantilla_variable(
 
     for _, row in df.iterrows():
         clave_prod = normalizar_texto(row["Producto / Descripción"])
-        target_row = None
-
         if modo == "actualizar_por_nombre" and clave_prod in indice_existentes:
             target_row = indice_existentes[clave_prod]
         else:
