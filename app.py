@@ -1,43 +1,28 @@
 import os
 import pandas as pd
-import openpyxl
 import streamlit as st
 
 from lector_comprobante import MODELOS_CANDIDATOS, extraer_datos_factura
 from mapeador_excel import (
-    consolidar_items,
-    detectar_columnas_hoja,
-    generar_excel_descargable,
-    inyectar_en_plantilla_variable,
+    COLUMNAS_PRESUPUESTO,
+    agrupar_por_semana,
+    construir_tabla_copiar_pegar,
+    detectar_fila_encabezado,
+    generar_excel_presupuesto_descargable,
+    inyectar_en_presupuesto_excel,
     listar_hojas_excel,
 )
 
 st.set_page_config(
-    page_title="FOSSO | Digitalizador de Facturas",
-    page_icon="🧾",
+    page_title="FOSSO | Presupuesto Logística",
+    page_icon="📊",
     layout="wide",
 )
 
-COLUMNAS_BASE = [
-    "N° Comprobante",
-    "Fecha",
-    "Proveedor",
-    "Producto / Descripción",
-    "Unidad",
-    "Cantidad",
-    "P. Unit. Orig.",
-    "Descuento",
-    "Total Final",
-    "Observación / Rubro",
-    "Estado",
-]
-
-if "registros_df" not in st.session_state:
-    st.session_state.registros_df = pd.DataFrame(columns=COLUMNAS_BASE)
+if "df_presupuesto" not in st.session_state:
+    st.session_state.df_presupuesto = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
 if "resumen_comprobantes" not in st.session_state:
     st.session_state.resumen_comprobantes = []
-if "archivos_procesados" not in st.session_state:
-    st.session_state.archivos_procesados = set()
 
 
 def obtener_api_key() -> str:
@@ -52,8 +37,8 @@ def obtener_api_key() -> str:
 
 
 with st.sidebar:
-    st.title("🧾 Facturas FOSSO")
-    st.caption("Herramienta independiente de extracción y carga logística")
+    st.title("📊 Presupuesto FOSSO")
+    st.caption("Agrupación por semana (SEM) para copiar y pegar en Excel")
 
     api_key_config = obtener_api_key()
     if not api_key_config:
@@ -63,345 +48,285 @@ with st.sidebar:
         st.success("Motor IA conectado")
         api_key_final = api_key_config
 
-    modelo_sel = st.selectbox(
-        "Modelo IA principal",
-        options=MODELOS_CANDIDATOS,
+    modelo_sel = st.selectbox("Modelo IA", options=MODELOS_CANDIDATOS, index=0)
+
+    st.divider()
+    st.subheader("Valores por defecto")
+    def_fecha = st.text_input("Fecha (DD/MM/YYYY)", value="")
+    def_pago = st.text_input("Método de Pago", value="CAJA CHICA")
+    def_cc = st.text_input("Centro de Costo", value="Unifrutti")
+    def_eerr = st.text_input("Clasificación para EERR", value="Costo de Ventas - Materia prima")
+    def_rubro = st.text_input("Rubro", value="")
+    def_igv = st.selectbox(
+        "Tratamiento IGV",
+        options=[
+            "Gravado (con crédito fiscal)",
+            "Sin crédito fiscal (boleta / ticket)",
+            "Exonerado / Inafecto",
+        ],
         index=0,
-        help="Si el modelo principal no está disponible, se prueban los respaldos automáticamente.",
     )
+    def_detr = st.selectbox("Afecto a Detracción", options=["No", "Sí"], index=0)
 
     st.divider()
-    operacion = st.text_input("Operación / Unidad", value="OPERACIÓN GENERAL")
-    semana = st.text_input("Semana / Periodo", value="SEM 50")
-    agrupar_duplicados = st.checkbox(
-        "Agrupar productos idénticos al consolidar",
-        value=False,
-        help="Suma cantidades y totales si un mismo producto aparece en varias facturas.",
-    )
-
-    st.divider()
-    if st.button("🗑️ Limpiar toda la sesión", use_container_width=True):
-        st.session_state.registros_df = pd.DataFrame(columns=COLUMNAS_BASE)
+    if st.button("🗑️ Limpiar sesión", use_container_width=True):
+        st.session_state.df_presupuesto = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
         st.session_state.resumen_comprobantes = []
-        st.session_state.archivos_procesados = set()
         st.rerun()
 
 
-st.header(f"Digitalización y Carga de Comprobantes — {operacion} ({semana})")
+st.header("Escaneo y Agrupación por Semana para Excel")
 
-tab_fotos, tab_manual, tab_excel = st.tabs(
+tab1, tab2, tab3 = st.tabs(
     [
-        "1️⃣ Subir Fotos de Facturas",
-        "2️⃣ Revisar / Llenado Manual",
-        "3️⃣ Exportar o Cargar a Excel Variable",
+        "1️⃣ Escanear Factura (Elegir SEM)",
+        "2️⃣ Tabla Editable / Manual",
+        "3️⃣ Copiar y Pegar / Descargar Excel",
     ]
 )
 
-with tab_fotos:
-    st.markdown(
-        "Sube fotos nítidas de tus facturas, boletas o tickets. El sistema optimiza contraste y resolución automáticamente."
-    )
+with tab1:
+    col_sem_top, col_fotos_top = st.columns([1.2, 2.8])
+    with col_sem_top:
+        sem_factura = st.text_input(
+            "¿A qué semana (SEM) pertenece esta factura?",
+            value="47",
+            help="Escribe el número de semana (ej. 45, 46, 47, 50). La factura se colocará debajo de lo ya cargado en esa semana.",
+        ).strip()
 
-    fotos = st.file_uploader(
-        "Selecciona una o varias imágenes (JPG, PNG, WEBP)",
-        type=["jpg", "jpeg", "png", "webp"],
-        accept_multiple_files=True,
-    )
+    with col_fotos_top:
+        fotos = st.file_uploader(
+            "Sube la foto o fotos de la factura (JPG, PNG, WEBP)",
+            type=["jpg", "jpeg", "png", "webp"],
+            accept_multiple_files=True,
+        )
 
-    if fotos:
-        col_btn, col_info = st.columns([1, 3])
-        with col_btn:
-            procesar = st.button("🔍 Extraer datos de fotos", type="primary", use_container_width=True)
-        with col_info:
-            st.info(
-                f"{len(fotos)} imagen(es) lista(s). Si alguna factura está borrosa, podrás completarla en la pestaña 2."
-            )
+    if fotos and st.button("🔍 Extraer y agrupar en su semana", type="primary"):
+        if not api_key_final:
+            st.error("Configura tu API Key de Gemini en Secrets o en la barra lateral.")
+        elif not sem_factura:
+            st.warning("Indica a qué semana (SEM) pertenece la factura.")
+        else:
+            nuevas_filas = []
+            for foto in fotos:
+                try:
+                    with st.spinner(f"Leyendo {foto.name} para SEM {sem_factura}..."):
+                        res = extraer_datos_factura(
+                            api_key=api_key_final,
+                            file_bytes=foto.getvalue(),
+                            nombre_archivo=foto.name,
+                            modelo_preferido=modelo_sel,
+                        )
 
-        if procesar:
-            if not api_key_final:
-                st.error("Falta configurar la API Key de Gemini en los secrets o en la barra lateral.")
-            else:
-                progreso = st.progress(0)
-                nuevas_filas = []
+                    st.session_state.resumen_comprobantes.append(
+                        {
+                            "SEM": sem_factura,
+                            "Archivo": foto.name,
+                            "N° Comprobante": res.get("numero_comprobante", ""),
+                            "Proveedor": res.get("proveedor", ""),
+                            "Total Doc": res.get("total_comprobante", 0.0),
+                            "Suma Ítems": res.get("suma_calculada_items", 0.0),
+                            "Diferencia": res.get("diferencia_total", 0.0),
+                            "Cuadra": "✅ Sí" if res.get("cuadra_exacto") else "⚠️ Revisar",
+                        }
+                    )
 
-                for idx, foto in enumerate(fotos):
-                    id_unico = f"{foto.name}_{foto.size}"
-                    if id_unico in st.session_state.archivos_procesados:
-                        st.warning(f"Omitido (ya procesado en esta sesión): {foto.name}")
-                        progreso.progress((idx + 1) / len(fotos))
-                        continue
+                    fecha_doc = res.get("fecha") or def_fecha
+                    comp_num = res.get("numero_comprobante", "")
+                    prov = res.get("proveedor", "")
+                    ref_sede = res.get("referencia_cliente_o_sede", "")
+                    cc_final = ref_sede if ref_sede and def_cc == "Unifrutti" else def_cc
 
-                    try:
-                        with st.spinner(f"Leyendo en alta calidad: {foto.name}..."):
-                            resultado = extraer_datos_factura(
-                                api_key=api_key_final,
-                                file_bytes=foto.getvalue(),
-                                nombre_archivo=foto.name,
-                                modelo_preferido=modelo_sel,
-                            )
+                    for item in res.get("items", []) or []:
+                        cant = float(item.get("cantidad", 0) or 0)
+                        pu_orig = float(item.get("precio_unitario_original", 0) or 0)
+                        desc = float(item.get("descuento_total_linea", 0) or 0)
+                        neto = float(item.get("subtotal_final_linea", 0) or 0)
+                        if neto <= 0 and cant > 0:
+                            neto = round(cant * pu_orig - desc, 2)
+                        pu_neto = round(neto / cant, 4) if cant > 0 else pu_orig
+                        obs_txt = f"Dscto {desc:.2f}" if desc > 0 else ""
+                        if ref_sede:
+                            obs_txt = f"{obs_txt} | Ref. {ref_sede}".strip(" |")
 
-                        st.session_state.archivos_procesados.add(id_unico)
-                        st.session_state.resumen_comprobantes.append(
+                        nuevas_filas.append(
                             {
-                                "Archivo": foto.name,
-                                "Tipo": resultado.get("tipo_comprobante", ""),
-                                "N° Comprobante": resultado.get("numero_comprobante", ""),
-                                "Proveedor": resultado.get("proveedor", ""),
-                                "Total Documento": resultado.get("total_comprobante", 0.0),
-                                "Suma Ítems": resultado.get("suma_calculada_items", 0.0),
-                                "Diferencia": resultado.get("diferencia_total", 0.0),
-                                "Cuadra": "✅ Sí" if resultado.get("cuadra_exacto") else "⚠️ Revisar",
-                                "Modelo": resultado.get("modelo_usado", ""),
+                                "SEM": sem_factura,
+                                "Fecha": fecha_doc,
+                                "Ítem / Descripción": item.get("descripcion", ""),
+                                "Unidad de Medida": item.get("unidad", "und"),
+                                "Cantidad": cant,
+                                "Precio Unitario (S/)": pu_neto,
+                                "Total (S/)": "",
+                                "Método de Pago": def_pago,
+                                "N° Factura / Comprobante": comp_num,
+                                "Proveedor": prov,
+                                "Centro de Costo": cc_final,
+                                "Clasificación para EERR": def_eerr,
+                                "Rubro": def_rubro,
+                                "Tratamiento IGV": def_igv,
+                                "Monto EERR sin IGV (S/)": "",
+                                "Afecto a Detracción": def_detr,
+                                "Concepto Detracción": "",
+                                "% Detracción": "",
+                                "Importe Detracción (S/)": 0.0,
+                                "Neto a Pagar Proveedor (S/)": "",
+                                "Observaciones": obs_txt,
+                                "Estado del registro": item.get("confianza_lectura", "OK"),
                             }
                         )
+                except Exception as exc:
+                    st.error(f"Error en {foto.name}: {exc}")
 
-                        for item in resultado.get("items", []) or []:
-                            nuevas_filas.append(
-                                {
-                                    "N° Comprobante": resultado.get("numero_comprobante", ""),
-                                    "Fecha": resultado.get("fecha", ""),
-                                    "Proveedor": resultado.get("proveedor", ""),
-                                    "Producto / Descripción": item.get("descripcion", ""),
-                                    "Unidad": item.get("unidad", "UND"),
-                                    "Cantidad": float(item.get("cantidad", 0) or 0),
-                                    "P. Unit. Orig.": float(item.get("precio_unitario_original", 0) or 0),
-                                    "Descuento": float(item.get("descuento_total_linea", 0) or 0),
-                                    "Total Final": float(item.get("subtotal_final_linea", 0) or 0),
-                                    "Observación / Rubro": "",
-                                    "Estado": item.get("confianza_lectura", "ALTA"),
-                                }
-                            )
-                    except Exception as e:
-                        st.error(
-                            f"Error leyendo {foto.name}: {e}. Puedes ingresarla manualmente en la pestaña 2."
-                        )
-
-                    progreso.progress((idx + 1) / len(fotos))
-
-                if nuevas_filas:
-                    df_nuevo = pd.DataFrame(nuevas_filas)
-                    st.session_state.registros_df = pd.concat(
-                        [st.session_state.registros_df, df_nuevo], ignore_index=True
-                    )
-                    st.success(
-                        f"Se agregaron {len(nuevas_filas)} ítems. Pasa a la pestaña 2 para revisar o completar."
-                    )
+            if nuevas_filas:
+                combinado = pd.concat(
+                    [st.session_state.df_presupuesto, pd.DataFrame(nuevas_filas)],
+                    ignore_index=True,
+                )
+                st.session_state.df_presupuesto = agrupar_por_semana(combinado)
+                st.success(
+                    f"Se agregaron {len(nuevas_filas)} filas a la SEM {sem_factura}, ubicadas debajo de lo anterior de esa semana."
+                )
 
     if st.session_state.resumen_comprobantes:
-        st.subheader("Control de cuadre por comprobante")
+        st.subheader("Comprobantes escaneados en la sesión")
         st.dataframe(
             pd.DataFrame(st.session_state.resumen_comprobantes),
             use_container_width=True,
             hide_index=True,
         )
 
-with tab_manual:
-    st.subheader("Agregar comprobante o ítem de forma manual")
-    st.caption("Úsalo cuando una factura esté borrosa, rota o quieras registrar un gasto directo sin foto.")
-
+with tab2:
+    st.subheader("Agregar fila manual o cambiar SEM de cualquier fila")
     with st.form("form_manual", clear_on_submit=True):
-        c1, c2, c3, c4 = st.columns([1.2, 1, 1.8, 2.2])
-        m_comp = c1.text_input("N° Comprobante *", placeholder="F001-000123")
-        m_fecha = c2.text_input("Fecha", placeholder="2026-12-12")
-        m_prov = c3.text_input("Proveedor", placeholder="MAKRO / DISTRIBUIDORA")
-        m_prod = c4.text_input("Producto / Descripción *", placeholder="POLLO ENTERO X KG")
+        c1, c2, c3, c4 = st.columns([0.9, 1.2, 2.6, 1])
+        m_sem = c1.text_input("SEM *", value=sem_factura if "sem_factura" in locals() and sem_factura else "47")
+        m_fec = c2.text_input("Fecha", value=def_fecha)
+        m_item = c3.text_input("Ítem / Descripción *")
+        m_und = c4.text_input("Unidad", value="und")
 
-        c5, c6, c7, c8, c9 = st.columns([0.8, 1, 1.1, 1.1, 1.8])
-        m_und = c5.text_input("Unidad", value="UND")
-        m_cant = c6.number_input("Cantidad *", min_value=0.0, value=1.0, step=0.5)
-        m_pu = c7.number_input("P. Unit. Orig. *", min_value=0.0, value=0.0, step=0.1)
-        m_desc = c8.number_input("Descuento Total", min_value=0.0, value=0.0, step=0.1)
-        m_obs = c9.text_input("Observación / Rubro", placeholder="Opcional")
+        c5, c6, c7, c8 = st.columns([1, 1.2, 1.5, 2])
+        m_cant = c5.number_input("Cantidad *", min_value=0.0, value=1.0, step=0.5)
+        m_pu = c6.number_input("Precio Unit. (S/) *", min_value=0.0, value=0.0, step=0.1)
+        m_comp = c7.text_input("N° Factura / Comp.")
+        m_prov = c8.text_input("Proveedor")
 
-        agregar_manual = st.form_submit_button("➕ Agregar ítem a la tabla", type="primary")
-        if agregar_manual:
-            if not m_prod.strip():
-                st.warning("Ingresa al menos el nombre del producto o descripción.")
-            else:
-                total_calc = round(m_cant * m_pu - m_desc, 2)
+        if st.form_submit_button("➕ Agregar fila a su semana", type="primary"):
+            if m_item.strip():
                 fila_m = pd.DataFrame(
                     [
                         {
-                            "N° Comprobante": m_comp.strip() or "MANUAL",
-                            "Fecha": m_fecha.strip(),
-                            "Proveedor": m_prov.strip(),
-                            "Producto / Descripción": m_prod.strip(),
-                            "Unidad": m_und.strip() or "UND",
+                            "SEM": m_sem.strip() or "47",
+                            "Fecha": m_fec,
+                            "Ítem / Descripción": m_item.strip(),
+                            "Unidad de Medida": m_und.strip() or "und",
                             "Cantidad": m_cant,
-                            "P. Unit. Orig.": m_pu,
-                            "Descuento": m_desc,
-                            "Total Final": total_calc,
-                            "Observación / Rubro": m_obs.strip(),
-                            "Estado": "MANUAL",
+                            "Precio Unitario (S/)": m_pu,
+                            "Total (S/)": "",
+                            "Método de Pago": def_pago,
+                            "N° Factura / Comprobante": m_comp.strip(),
+                            "Proveedor": m_prov.strip(),
+                            "Centro de Costo": def_cc,
+                            "Clasificación para EERR": def_eerr,
+                            "Rubro": def_rubro,
+                            "Tratamiento IGV": def_igv,
+                            "Monto EERR sin IGV (S/)": "",
+                            "Afecto a Detracción": def_detr,
+                            "Concepto Detracción": "",
+                            "% Detracción": "",
+                            "Importe Detracción (S/)": 0.0,
+                            "Neto a Pagar Proveedor (S/)": "",
+                            "Observaciones": "",
+                            "Estado del registro": "OK",
                         }
                     ]
                 )
-                st.session_state.registros_df = pd.concat(
-                    [st.session_state.registros_df, fila_m], ignore_index=True
-                )
-                st.success(f"Agregado: {m_prod.strip()} (Total: S/ {total_calc:.2f})")
+                comb = pd.concat([st.session_state.df_presupuesto, fila_m], ignore_index=True)
+                st.session_state.df_presupuesto = agrupar_por_semana(comb)
+                st.rerun()
 
-    st.divider()
-    st.subheader("Tabla editable de ítems cargados")
-    st.caption(
-        "Haz doble clic en cualquier celda para corregir cantidades, precios o nombres. También puedes agregar o borrar filas."
-    )
-
-    df_editado = st.data_editor(
-        st.session_state.registros_df,
+    editado = st.data_editor(
+        st.session_state.df_presupuesto,
         num_rows="dynamic",
         use_container_width=True,
         hide_index=True,
-        column_config={
-            "Cantidad": st.column_config.NumberColumn(format="%.2f"),
-            "P. Unit. Orig.": st.column_config.NumberColumn(format="%.2f"),
-            "Descuento": st.column_config.NumberColumn(format="%.2f"),
-            "Total Final": st.column_config.NumberColumn(format="%.2f"),
-        },
     )
-
-    if st.button("💾 Confirmar cambios y recalcular totales"):
-        st.session_state.registros_df = consolidar_items(df_editado, agrupar_repetidos=False)
-        st.success("Tabla actualizada y totales recalculados.")
+    if st.button("💾 Reagrupar por semana y guardar"):
+        st.session_state.df_presupuesto = agrupar_por_semana(editado)
+        st.success("Filas reagrupadas por semana y guardadas.")
         st.rerun()
 
-    if not st.session_state.registros_df.empty:
-        total_acumulado = pd.to_numeric(
-            st.session_state.registros_df["Total Final"], errors="coerce"
-        ).sum()
-        st.metric("Total Acumulado en Sesión", f"S/ {total_acumulado:,.2f}")
-
-with tab_excel:
-    if st.session_state.registros_df.empty:
-        st.info(
-            "Aún no hay ítems cargados. Sube fotos en la pestaña 1 o agrégalos manualmente en la pestaña 2."
-        )
+with tab3:
+    if st.session_state.df_presupuesto.empty:
+        st.info("Primero escanea una factura en la pestaña 1 o agrega filas en la pestaña 2.")
     else:
-        df_final = consolidar_items(
-            st.session_state.registros_df, agrupar_repetidos=agrupar_duplicados
+        df_agrupado = agrupar_por_semana(st.session_state.df_presupuesto)
+        semanas_disponibles = ["Todas las semanas (agrupadas)"] + list(
+            dict.fromkeys(str(s) for s in df_agrupado["SEM"])
         )
 
-        st.subheader("Opción A: Descargar Excel Consolidado o Copiar Columnas")
-        excel_limpio = generar_excel_descargable(df_final, operacion=operacion, semana=semana)
-        st.download_button(
-            label="📥 Descargar Excel Consolidado (.xlsx)",
-            data=excel_limpio,
-            file_name=f"Facturas_{operacion.replace(' ', '_')}_{semana.replace(' ', '_')}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary",
+        col_f1, col_f2, col_f3 = st.columns([1.5, 1.2, 1.3])
+        filtro_sem = col_f1.selectbox("Filtrar bloque para copiar y pegar", options=semanas_disponibles)
+        fila_ini_pegado = col_f2.number_input(
+            "Fila donde pegarás en Excel", min_value=1, max_value=5000, value=9
+        )
+        tipo_valores = col_f3.radio(
+            "Pegar en Excel como",
+            options=["Fórmulas (=E*F, =G/1.18, =G-S)", "Valores calculados"],
+            index=0,
         )
 
-        with st.expander("📋 Ver vista rápida para copiar y pegar directo en cualquier Excel"):
-            st.dataframe(
-                df_final[
-                    [
-                        "Producto / Descripción",
-                        "Unidad",
-                        "Cantidad",
-                        "P. Unit. Orig.",
-                        "Descuento",
-                        "Total Final",
-                        "N° Comprobante",
-                    ]
-                ],
-                use_container_width=True,
-                hide_index=True,
-            )
+        df_filtrado = (
+            df_agrupado
+            if filtro_sem == "Todas las semanas (agrupadas)"
+            else df_agrupado[df_agrupado["SEM"].astype(str) == str(filtro_sem)]
+        )
+
+        tabla_copiar = construir_tabla_copiar_pegar(
+            df_filtrado,
+            fila_inicial_excel=int(fila_ini_pegado),
+            incluir_formulas=tipo_valores.startswith("Fórmulas"),
+        )
+
+        st.subheader("Tabla lista para seleccionar, copiar y pegar en tu Excel")
+        st.caption(
+            "Selecciona las celdas desde SEM (Col. A) hasta Estado del registro (Col. V), copia y pega directamente en tu Excel."
+        )
+        st.dataframe(tabla_copiar, use_container_width=True, hide_index=True)
 
         st.divider()
-        st.subheader("Opción B: Cargar dentro de un Excel existente (estructura variable)")
-        st.caption(
-            "Sube el Excel de tu operación aunque tenga columnas en distinto orden o filas diferentes. "
-            "La app detecta los encabezados y te deja ajustarlos antes de guardar."
-        )
-
-        archivo_destino = st.file_uploader("Sube tu archivo Excel destino (.xlsx)", type=["xlsx"])
-
-        if archivo_destino:
-            bytes_destino = archivo_destino.getvalue()
-            hojas = listar_hojas_excel(bytes_destino)
-            hoja_sel = st.selectbox("Selecciona la hoja destino", options=hojas)
-
-            fila_det, mapeo_det = detectar_columnas_hoja(bytes_destino, hoja_sel)
-
-            st.markdown(
-                "**Configuración de columnas para este archivo:** (Ajusta si alguna columna tiene otro nombre)"
+        col_dl1, col_dl2 = st.columns(2)
+        with col_dl1:
+            xlsx_nuevo = generar_excel_presupuesto_descargable(
+                df_filtrado, fila_inicial_excel=int(fila_ini_pegado)
             )
-            c_f, c_m = st.columns([1, 2])
-            fila_enc = c_f.number_input(
-                "Fila donde están los encabezados", min_value=1, max_value=100, value=fila_det
-            )
-            modo_carga = c_m.radio(
-                "¿Cómo quieres insertar los datos?",
-                options=["anexar_al_final", "actualizar_por_nombre"],
-                format_func=lambda x: (
-                    "Agregar como filas nuevas al final de la tabla"
-                    if x == "anexar_al_final"
-                    else "Actualizar filas existentes si el producto coincide (y agregar nuevos al final)"
-                ),
+            st.download_button(
+                label="📥 Descargar Excel con Fórmulas (.xlsx)",
+                data=xlsx_nuevo,
+                file_name=f"PRESUPUESTO_SEM_{filtro_sem.replace(' ', '_')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
             )
 
-            letras_disponibles = ["(No usar)"] + [
-                openpyxl.utils.get_column_letter(i) for i in range(1, 27)
-            ]
-
-            def letra_inicial(campo: str) -> int:
-                col_num = mapeo_det.get(campo)
-                if col_num and 1 <= col_num <= 26:
-                    return col_num
-                return 0
-
-            col1, col2, col3, col4 = st.columns(4)
-            sel_desc = col1.selectbox(
-                "Col. Producto / Descripción", letras_disponibles, index=letra_inicial("descripcion")
+        with col_dl2:
+            archivo_base = st.file_uploader(
+                "O inyectar directo en tu PRESUPUESTO_LOGISTICA.xlsx", type=["xlsx"]
             )
-            sel_cant = col2.selectbox(
-                "Col. Cantidad", letras_disponibles, index=letra_inicial("cantidad")
-            )
-            sel_pu = col3.selectbox(
-                "Col. Precio Unitario", letras_disponibles, index=letra_inicial("precio_unit")
-            )
-            sel_tot = col4.selectbox(
-                "Col. Total Final", letras_disponibles, index=letra_inicial("total")
-            )
-
-            col5, col6, col7 = st.columns(3)
-            sel_und = col5.selectbox(
-                "Col. Unidad", letras_disponibles, index=letra_inicial("unidad")
-            )
-            sel_dcto = col6.selectbox(
-                "Col. Descuento", letras_disponibles, index=letra_inicial("descuento")
-            )
-            sel_obs = col7.selectbox(
-                "Col. Observación / N° Factura", letras_disponibles, index=letra_inicial("observacion")
-            )
-
-            def a_indice(letra: str):
-                return None if letra == "(No usar)" else openpyxl.utils.column_index_from_string(letra)
-
-            mapeo_final = {
-                "descripcion": a_indice(sel_desc),
-                "cantidad": a_indice(sel_cant),
-                "precio_unit": a_indice(sel_pu),
-                "total": a_indice(sel_tot),
-                "unidad": a_indice(sel_und),
-                "descuento": a_indice(sel_dcto),
-                "observacion": a_indice(sel_obs),
-            }
-
-            if st.button("⚙️ Generar Excel actualizado", type="primary"):
-                excel_actualizado = inyectar_en_plantilla_variable(
-                    plantilla_bytes=bytes_destino,
-                    nombre_hoja=hoja_sel,
-                    fila_encabezado=int(fila_enc),
-                    mapeo_columnas=mapeo_final,
-                    df=df_final,
-                    modo=modo_carga,
-                )
-                st.success("Archivo actualizado correctamente.")
-                st.download_button(
-                    label="📥 Descargar Excel Actualizado (.xlsx)",
-                    data=excel_actualizado,
-                    file_name=f"ACTUALIZADO_{archivo_destino.name}",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
+            if archivo_base:
+                raw = archivo_base.getvalue()
+                hojas = listar_hojas_excel(raw)
+                hoja_dest = st.selectbox("Hoja destino", options=hojas)
+                fila_enc_det = detectar_fila_encabezado(raw, hoja_dest)
+                if st.button("⚙️ Insertar en mi Excel", type="primary"):
+                    actualizado = inyectar_en_presupuesto_excel(
+                        plantilla_bytes=raw,
+                        nombre_hoja=hoja_dest,
+                        fila_encabezado=fila_enc_det,
+                        df=df_filtrado,
+                    )
+                    st.download_button(
+                        label="📥 Descargar Excel Actualizado",
+                        data=actualizado,
+                        file_name=f"ACTUALIZADO_{archivo_base.name}",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
