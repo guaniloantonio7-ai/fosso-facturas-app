@@ -1,53 +1,57 @@
+import json
 import os
+import urllib.request
 import pandas as pd
 import streamlit as st
 
 from lector_comprobante import MODELOS_CANDIDATOS, extraer_datos_factura
-from mapeador_excel import (
-    COLUMNAS_PRESUPUESTO,
-    agrupar_por_semana,
-    cargar_bandeja_compartida,
-    construir_tabla_copiar_pegar,
-    dataframe_a_tsv_copiar,
-    guardar_en_bandeja_compartida,
-    limpiar_bandeja_compartida,
-)
+from mapeador_excel import COLUMNAS_PRESUPUESTO, agrupar_por_semana, construir_tabla_copiar_pegar, dataframe_a_tsv_copiar
 
-st.set_page_config(
-    page_title="FOSSO | Copiar y Pegar Facturas",
-    page_icon="📋",
-    layout="wide",
-)
+st.set_page_config(page_title="FOSSO | Insumos por Semana", page_icon="📋", layout="wide")
 
-if "df_presupuesto" not in st.session_state:
-    st.session_state.df_presupuesto = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
-if "resumen_comprobantes" not in st.session_state:
-    st.session_state.resumen_comprobantes = []
+if "df_insumos" not in st.session_state:
+    st.session_state.df_insumos = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
 
 
 def obtener_api_key() -> str:
     try:
-        if "GEMINI_API_KEY" in st.secrets:
-            valor = str(st.secrets["GEMINI_API_KEY"]).strip()
-            if valor:
-                return valor
+        if "GEMINI_API_KEY" in st.secrets and str(st.secrets["GEMINI_API_KEY"]).strip():
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
     except Exception:
         pass
     return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
+def obtener_webhook_url() -> str:
+    try:
+        if "WEBHOOK_SHEETS_URL" in st.secrets and str(st.secrets["WEBHOOK_SHEETS_URL"]).strip():
+            return str(st.secrets["WEBHOOK_SHEETS_URL"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("WEBHOOK_SHEETS_URL", "").strip()
+
+
+def enviar_a_sheets(url: str, df_filas: pd.DataFrame) -> int:
+    payload = json.dumps({"items": df_filas.to_dict(orient="records")}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return int(data.get("insertados", len(df_filas)))
+
+
+def leer_desde_sheets(url: str) -> pd.DataFrame:
+    with urllib.request.urlopen(url, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        filas = data.get("filas", [])
+        if not filas:
+            return pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
+        return agrupar_por_semana(pd.DataFrame(filas))
+
+
 with st.sidebar:
-    st.title("📋 Facturas FOSSO")
-    st.caption("Modo directo: copiar y pegar en Excel")
-
-    api_key_config = obtener_api_key()
-    if not api_key_config:
-        api_key_input = st.text_input("API Key de Gemini", type="password")
-        api_key_final = api_key_input.strip()
-    else:
-        st.success("Motor IA conectado")
-        api_key_final = api_key_config
-
+    st.title("📋 Insumos FOSSO")
+    api_key = obtener_api_key() or st.text_input("API Key de Gemini", type="password").strip()
+    webhook_url = obtener_webhook_url() or st.text_input("URL Web App Google Sheets", value="").strip()
     modelo_sel = st.selectbox("Modelo IA", options=MODELOS_CANDIDATOS, index=0)
 
     st.divider()
@@ -56,262 +60,104 @@ with st.sidebar:
     def_cc = st.text_input("Centro de Costo", value="Unifrutti")
     def_eerr = st.text_input("Clasificación para EERR", value="Costo de Ventas - Materia prima")
     def_rubro = st.text_input("Rubro", value="")
-    def_igv = st.selectbox(
-        "Tratamiento IGV",
-        options=[
-            "Gravado (con crédito fiscal)",
-            "Sin crédito fiscal (boleta / ticket)",
-            "Exonerado / Inafecto",
-        ],
-        index=0,
-    )
-    def_detr = st.selectbox("Afecto a Detracción", options=["No", "Sí"], index=0)
-
-    st.divider()
-    if st.button("🗑️ Limpiar sesión actual", use_container_width=True):
-        st.session_state.df_presupuesto = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
-        st.session_state.resumen_comprobantes = []
-        st.rerun()
+    def_igv = st.selectbox("Tratamiento IGV", ["Gravado (con crédito fiscal)", "Sin crédito fiscal (boleta / ticket)", "Exonerado / Inafecto"])
+    def_detr = st.selectbox("Afecto a Detracción", ["No", "Sí"])
 
 
-st.header("Escaneo por Semana → Tabla Lista para Copiar y Pegar")
+st.header("Extracción Insumo por Insumo + Sincronización Celular ↔ PC")
 
-tab1, tab2, tab3 = st.tabs(
-    [
-        "1️⃣ Escanear Factura (Elegir SEM)",
-        "2️⃣ Revisar / Manual",
-        "3️⃣ Copiar para Excel + Recibidos del Celular",
-    ]
-)
+tab_scan, tab_pc = st.tabs(["1️⃣ Escanear Factura (Detalle Insumo por Insumo)", "2️⃣ Ver en PC y Copiar para Excel"])
 
-with tab1:
-    col_sem_top, col_fotos_top = st.columns([1.2, 2.8])
-    with col_sem_top:
-        sem_factura = st.text_input(
-            "¿A qué semana (SEM) pertenece esta factura?",
-            value="49",
-            help="La factura se colocará debajo de lo ya cargado en esa misma semana.",
-        ).strip()
+with tab_scan:
+    c_sem, c_img = st.columns([1, 3])
+    sem_sel = c_sem.text_input("Semana (SEM) de la factura", value="49").strip()
+    fotos = c_img.file_uploader("Sube fotos de la factura (toma 2 fotos si el ticket es largo)", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True)
 
-    with col_fotos_top:
-        fotos = st.file_uploader(
-            "Sube la foto o fotos de la factura (JPG, PNG, WEBP)",
-            type=["jpg", "jpeg", "png", "webp"],
-            accept_multiple_files=True,
-        )
-
-    if fotos and st.button("🔍 Extraer y agrupar en su semana", type="primary"):
-        if not api_key_final:
-            st.error("Configura tu API Key de Gemini en Secrets o en la barra lateral.")
-        elif not sem_factura:
-            st.warning("Indica a qué semana (SEM) pertenece la factura.")
+    if fotos and st.button("🔍 Extraer insumo por insumo", type="primary"):
+        if not api_key:
+            st.error("Falta la API Key de Gemini.")
         else:
-            nuevas_filas = []
+            filas_nuevas = []
             for foto in fotos:
-                try:
-                    with st.spinner(f"Leyendo {foto.name} para SEM {sem_factura}..."):
-                        res = extraer_datos_factura(
-                            api_key=api_key_final,
-                            file_bytes=foto.getvalue(),
-                            nombre_archivo=foto.name,
-                            modelo_preferido=modelo_sel,
-                        )
+                res = extraer_datos_factura(api_key=api_key, file_bytes=foto.getvalue(), nombre_archivo=foto.name, modelo_preferido=modelo_sel)
+                fecha_doc = res.get("fecha") or def_fecha
+                comp_num = res.get("numero_comprobante", "")
+                prov = res.get("proveedor", "")
+                ref_sede = res.get("referencia_cliente_o_sede", "")
+                cc_val = ref_sede if ref_sede and def_cc == "Unifrutti" else def_cc
 
-                    st.session_state.resumen_comprobantes.append(
-                        {
-                            "SEM": sem_factura,
-                            "Archivo": foto.name,
-                            "N° Comprobante": res.get("numero_comprobante", ""),
-                            "Proveedor": res.get("proveedor", ""),
-                            "Total Doc": res.get("total_comprobante", 0.0),
-                            "Suma Ítems": res.get("suma_calculada_items", 0.0),
-                            "Diferencia": res.get("diferencia_total", 0.0),
-                            "Cuadra": "✅ Sí" if res.get("cuadra_exacto") else "⚠️ Revisar",
-                        }
-                    )
+                for it in res.get("items", []) or []:
+                    cant = float(it.get("cantidad", 0) or 0)
+                    pu_orig = float(it.get("precio_unitario_original", 0) or 0)
+                    desc = float(it.get("descuento_total_linea", 0) or 0)
+                    neto = float(it.get("subtotal_final_linea", 0) or 0)
+                    if neto <= 0 and cant > 0:
+                        neto = round(cant * pu_orig - desc, 2)
+                    pu_neto = round(neto / cant, 4) if cant > 0 else pu_orig
+                    obs = f"Dscto {desc:.2f}" if desc > 0 else ""
+                    if ref_sede:
+                        obs = f"{obs} | Ref. {ref_sede}".strip(" |")
 
-                    fecha_doc = res.get("fecha") or def_fecha
-                    comp_num = res.get("numero_comprobante", "")
-                    prov = res.get("proveedor", "")
-                    ref_sede = res.get("referencia_cliente_o_sede", "")
-                    cc_final = ref_sede if ref_sede and def_cc == "Unifrutti" else def_cc
+                    filas_nuevas.append({
+                        "SEM": sem_sel,
+                        "Fecha": fecha_doc,
+                        "Ítem / Descripción": it.get("descripcion", ""),
+                        "Unidad de Medida": it.get("unidad", "und"),
+                        "Cantidad": cant,
+                        "Precio Unitario (S/)": pu_neto,
+                        "Total (S/)": "",
+                        "Método de Pago": def_pago,
+                        "N° Factura / Comprobante": comp_num,
+                        "Proveedor": prov,
+                        "Centro de Costo": cc_val,
+                        "Clasificación para EERR": def_eerr,
+                        "Rubro": def_rubro,
+                        "Tratamiento IGV": def_igv,
+                        "Monto EERR sin IGV (S/)": "",
+                        "Afecto a Detracción": def_detr,
+                        "Concepto Detracción": "",
+                        "% Detracción": "",
+                        "Importe Detracción (S/)": 0.0,
+                        "Neto a Pagar Proveedor (S/)": "",
+                        "Observaciones": obs,
+                        "Estado del registro": it.get("confianza_lectura", "OK"),
+                    })
 
-                    for item in res.get("items", []) or []:
-                        cant = float(item.get("cantidad", 0) or 0)
-                        pu_orig = float(item.get("precio_unitario_original", 0) or 0)
-                        desc = float(item.get("descuento_total_linea", 0) or 0)
-                        neto = float(item.get("subtotal_final_linea", 0) or 0)
-                        if neto <= 0 and cant > 0:
-                            neto = round(cant * pu_orig - desc, 2)
-                        pu_neto = round(neto / cant, 4) if cant > 0 else pu_orig
-                        obs_txt = f"Dscto {desc:.2f}" if desc > 0 else ""
-                        if ref_sede:
-                            obs_txt = f"{obs_txt} | Ref. {ref_sede}".strip(" |")
-
-                        nuevas_filas.append(
-                            {
-                                "SEM": sem_factura,
-                                "Fecha": fecha_doc,
-                                "Ítem / Descripción": item.get("descripcion", ""),
-                                "Unidad de Medida": item.get("unidad", "und"),
-                                "Cantidad": cant,
-                                "Precio Unitario (S/)": pu_neto,
-                                "Total (S/)": "",
-                                "Método de Pago": def_pago,
-                                "N° Factura / Comprobante": comp_num,
-                                "Proveedor": prov,
-                                "Centro de Costo": cc_final,
-                                "Clasificación para EERR": def_eerr,
-                                "Rubro": def_rubro,
-                                "Tratamiento IGV": def_igv,
-                                "Monto EERR sin IGV (S/)": "",
-                                "Afecto a Detracción": def_detr,
-                                "Concepto Detracción": "",
-                                "% Detracción": "",
-                                "Importe Detracción (S/)": 0.0,
-                                "Neto a Pagar Proveedor (S/)": "",
-                                "Observaciones": obs_txt,
-                                "Estado del registro": item.get("confianza_lectura", "OK"),
-                            }
-                        )
-                except Exception as exc:
-                    st.error(f"Error en {foto.name}: {exc}")
-
-            if nuevas_filas:
-                combinado = pd.concat(
-                    [st.session_state.df_presupuesto, pd.DataFrame(nuevas_filas)],
-                    ignore_index=True,
-                )
-                st.session_state.df_presupuesto = agrupar_por_semana(combinado)
-                st.success(
-                    f"Se agregaron {len(nuevas_filas)} filas a la SEM {sem_factura}, ubicadas debajo de lo anterior de esa semana."
+            if filas_nuevas:
+                st.session_state.df_insumos = agrupar_por_semana(
+                    pd.concat([st.session_state.df_insumos, pd.DataFrame(filas_nuevas)], ignore_index=True)
                 )
 
-    if st.session_state.resumen_comprobantes:
-        st.subheader("Comprobantes escaneados en esta sesión")
-        st.dataframe(
-            pd.DataFrame(st.session_state.resumen_comprobantes),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-with tab2:
-    st.subheader("Agregar fila manual o ajustar datos antes de copiar")
-    with st.form("form_manual", clear_on_submit=True):
-        c1, c2, c3, c4 = st.columns([0.9, 1.2, 2.6, 1])
-        m_sem = c1.text_input("SEM *", value=sem_factura if "sem_factura" in locals() and sem_factura else "49")
-        m_fec = c2.text_input("Fecha", value=def_fecha)
-        m_item = c3.text_input("Ítem / Descripción *")
-        m_und = c4.text_input("Unidad", value="und")
-
-        c5, c6, c7, c8 = st.columns([1, 1.2, 1.5, 2])
-        m_cant = c5.number_input("Cantidad *", min_value=0.0, value=1.0, step=0.5)
-        m_pu = c6.number_input("Precio Unit. (S/) *", min_value=0.0, value=0.0, step=0.1)
-        m_comp = c7.text_input("N° Factura / Comp.")
-        m_prov = c8.text_input("Proveedor")
-
-        if st.form_submit_button("➕ Agregar fila a su semana", type="primary"):
-            if m_item.strip():
-                fila_m = pd.DataFrame(
-                    [
-                        {
-                            "SEM": m_sem.strip() or "49",
-                            "Fecha": m_fec,
-                            "Ítem / Descripción": m_item.strip(),
-                            "Unidad de Medida": m_und.strip() or "und",
-                            "Cantidad": m_cant,
-                            "Precio Unitario (S/)": m_pu,
-                            "Total (S/)": "",
-                            "Método de Pago": def_pago,
-                            "N° Factura / Comprobante": m_comp.strip(),
-                            "Proveedor": m_prov.strip(),
-                            "Centro de Costo": def_cc,
-                            "Clasificación para EERR": def_eerr,
-                            "Rubro": def_rubro,
-                            "Tratamiento IGV": def_igv,
-                            "Monto EERR sin IGV (S/)": "",
-                            "Afecto a Detracción": def_detr,
-                            "Concepto Detracción": "",
-                            "% Detracción": "",
-                            "Importe Detracción (S/)": 0.0,
-                            "Neto a Pagar Proveedor (S/)": "",
-                            "Observaciones": "",
-                            "Estado del registro": "OK",
-                        }
-                    ]
-                )
-                comb = pd.concat([st.session_state.df_presupuesto, fila_m], ignore_index=True)
-                st.session_state.df_presupuesto = agrupar_por_semana(comb)
-                st.rerun()
-
-    editado = st.data_editor(
-        st.session_state.df_presupuesto,
-        num_rows="dynamic",
-        use_container_width=True,
-        hide_index=True,
-    )
-    if st.button("💾 Reagrupar por semana y guardar"):
-        st.session_state.df_presupuesto = agrupar_por_semana(editado)
-        st.success("Filas reagrupadas por semana y guardadas.")
+    st.subheader("Detalle insumo por insumo (editable)")
+    edit_df = st.data_editor(st.session_state.df_insumos, num_rows="dynamic", use_container_width=True, hide_index=True)
+    if st.button("💾 Guardar cambios y reagrupar por SEM"):
+        st.session_state.df_insumos = agrupar_por_semana(edit_df)
         st.rerun()
 
-with tab3:
-    df_bandeja = cargar_bandeja_compartida()
-    st.subheader("Bandeja compartida (subido desde el celular / otros envíos)")
-    if df_bandeja.empty:
-        st.info("Aún no hay filas enviadas a la bandeja compartida.")
+    if not st.session_state.df_insumos.empty and webhook_url:
+        if st.button("📤 Enviar insumos a la bandeja compartida (para ver en la PC)", type="primary"):
+            n_ok = enviar_a_sheets(webhook_url, st.session_state.df_insumos)
+            st.success(f"Se enviaron {n_ok} insumos a la bandeja compartida.")
+
+with tab_pc:
+    if webhook_url and st.button("🔄 Actualizar desde bandeja compartida (ver lo subido desde el celular)", type="primary"):
+        st.session_state.df_insumos = leer_desde_sheets(webhook_url)
+        st.rerun()
+
+    if st.session_state.df_insumos.empty:
+        st.info("Aún no hay insumos cargados. Escanea una factura en la pestaña 1 o pulsa 'Actualizar desde bandeja compartida'.")
     else:
-        st.success(f"Hay {len(df_bandeja)} fila(s) en la bandeja compartida listas para ver o traer a tu tabla.")
-        st.dataframe(df_bandeja, use_container_width=True, hide_index=True)
-        col_b1, col_b2 = st.columns(2)
-        if col_b1.button("⬇️ Traer filas de la bandeja a mi tabla actual", type="primary"):
-            comb_b = pd.concat([st.session_state.df_presupuesto, df_bandeja], ignore_index=True)
-            st.session_state.df_presupuesto = agrupar_por_semana(comb_b)
-            st.rerun()
-        if col_b2.button("🧹 Vaciar bandeja compartida"):
-            limpiar_bandeja_compartida()
-            st.rerun()
+        df_ag = agrupar_por_semana(st.session_state.df_insumos)
+        semanas = ["Todas las semanas"] + list(dict.fromkeys(str(x) for x in df_ag["SEM"]))
+        c1, c2 = st.columns([1.5, 1])
+        sem_filtro = c1.selectbox("Filtrar por SEM", semanas)
+        fila_excel = c2.number_input("Fila inicial en tu Excel", min_value=1, max_value=5000, value=9)
 
-    st.divider()
+        df_vista = df_ag if sem_filtro == "Todas las semanas" else df_ag[df_ag["SEM"].astype(str) == str(sem_filtro)]
+        tabla_pegar = construir_tabla_copiar_pegar(df_vista, fila_inicial_excel=int(fila_excel), incluir_formulas=True)
 
-    if st.session_state.df_presupuesto.empty:
-        st.info("Escanea una factura en la pestaña 1, agrega filas en la pestaña 2 o trae filas de la bandeja.")
-    else:
-        if st.button("📤 Enviar mis filas actuales a la bandeja compartida"):
-            n_env = guardar_en_bandeja_compartida(st.session_state.df_presupuesto)
-            st.success(f"Se enviaron {n_env} fila(s) a la bandeja compartida.")
+        st.subheader("Tabla insumo por insumo lista para copiar y pegar")
+        st.dataframe(tabla_pegar, use_container_width=True, hide_index=True)
 
-        df_agrupado = agrupar_por_semana(st.session_state.df_presupuesto)
-        semanas_disponibles = ["Todas las semanas (agrupadas)"] + list(
-            dict.fromkeys(str(s) for s in df_agrupado["SEM"])
-        )
-
-        col_f1, col_f2, col_f3 = st.columns([1.5, 1.2, 1.3])
-        filtro_sem = col_f1.selectbox("Semana a copiar", options=semanas_disponibles)
-        fila_ini_pegado = col_f2.number_input(
-            "Fila inicial donde pegarás en Excel", min_value=1, max_value=5000, value=9
-        )
-        tipo_valores = col_f3.radio(
-            "Formato de columnas",
-            options=["Fórmulas (=E*F, =G/1.18, =G-S)", "Valores calculados"],
-            index=0,
-        )
-
-        df_filtrado = (
-            df_agrupado
-            if filtro_sem == "Todas las semanas (agrupadas)"
-            else df_agrupado[df_agrupado["SEM"].astype(str) == str(filtro_sem)]
-        )
-
-        tabla_copiar = construir_tabla_copiar_pegar(
-            df_filtrado,
-            fila_inicial_excel=int(fila_ini_pegado),
-            incluir_formulas=tipo_valores.startswith("Fórmulas"),
-        )
-
-        st.subheader("Tabla lista para copiar y pegar en tu Excel")
-        st.dataframe(tabla_copiar, use_container_width=True, hide_index=True)
-
-        st.subheader("Bloque de texto separado por columnas (copiar con un clic en el ícono de la esquina)")
-        texto_tsv = dataframe_a_tsv_copiar(tabla_copiar, incluir_encabezados=False)
-        st.code(texto_tsv, language="tsv")
+        st.subheader("Texto separado por columnas (copiar y pegar con Ctrl+V en Excel)")
+        st.code(dataframe_a_tsv_copiar(tabla_pegar, incluir_encabezados=False), language="tsv")
