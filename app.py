@@ -6,16 +6,16 @@ from lector_comprobante import MODELOS_CANDIDATOS, extraer_datos_factura
 from mapeador_excel import (
     COLUMNAS_PRESUPUESTO,
     agrupar_por_semana,
+    cargar_bandeja_compartida,
     construir_tabla_copiar_pegar,
-    detectar_fila_encabezado,
-    generar_excel_presupuesto_descargable,
-    inyectar_en_presupuesto_excel,
-    listar_hojas_excel,
+    dataframe_a_tsv_copiar,
+    guardar_en_bandeja_compartida,
+    limpiar_bandeja_compartida,
 )
 
 st.set_page_config(
-    page_title="FOSSO | Presupuesto Logística",
-    page_icon="📊",
+    page_title="FOSSO | Copiar y Pegar Facturas",
+    page_icon="📋",
     layout="wide",
 )
 
@@ -37,8 +37,8 @@ def obtener_api_key() -> str:
 
 
 with st.sidebar:
-    st.title("📊 Presupuesto FOSSO")
-    st.caption("Agrupación por semana (SEM) para copiar y pegar en Excel")
+    st.title("📋 Facturas FOSSO")
+    st.caption("Modo directo: copiar y pegar en Excel")
 
     api_key_config = obtener_api_key()
     if not api_key_config:
@@ -51,7 +51,6 @@ with st.sidebar:
     modelo_sel = st.selectbox("Modelo IA", options=MODELOS_CANDIDATOS, index=0)
 
     st.divider()
-    st.subheader("Valores por defecto")
     def_fecha = st.text_input("Fecha (DD/MM/YYYY)", value="")
     def_pago = st.text_input("Método de Pago", value="CAJA CHICA")
     def_cc = st.text_input("Centro de Costo", value="Unifrutti")
@@ -69,19 +68,19 @@ with st.sidebar:
     def_detr = st.selectbox("Afecto a Detracción", options=["No", "Sí"], index=0)
 
     st.divider()
-    if st.button("🗑️ Limpiar sesión", use_container_width=True):
+    if st.button("🗑️ Limpiar sesión actual", use_container_width=True):
         st.session_state.df_presupuesto = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
         st.session_state.resumen_comprobantes = []
         st.rerun()
 
 
-st.header("Escaneo y Agrupación por Semana para Excel")
+st.header("Escaneo por Semana → Tabla Lista para Copiar y Pegar")
 
 tab1, tab2, tab3 = st.tabs(
     [
         "1️⃣ Escanear Factura (Elegir SEM)",
-        "2️⃣ Tabla Editable / Manual",
-        "3️⃣ Copiar y Pegar / Descargar Excel",
+        "2️⃣ Revisar / Manual",
+        "3️⃣ Copiar para Excel + Recibidos del Celular",
     ]
 )
 
@@ -90,8 +89,8 @@ with tab1:
     with col_sem_top:
         sem_factura = st.text_input(
             "¿A qué semana (SEM) pertenece esta factura?",
-            value="47",
-            help="Escribe el número de semana (ej. 45, 46, 47, 50). La factura se colocará debajo de lo ya cargado en esa semana.",
+            value="49",
+            help="La factura se colocará debajo de lo ya cargado en esa misma semana.",
         ).strip()
 
     with col_fotos_top:
@@ -189,7 +188,7 @@ with tab1:
                 )
 
     if st.session_state.resumen_comprobantes:
-        st.subheader("Comprobantes escaneados en la sesión")
+        st.subheader("Comprobantes escaneados en esta sesión")
         st.dataframe(
             pd.DataFrame(st.session_state.resumen_comprobantes),
             use_container_width=True,
@@ -197,10 +196,10 @@ with tab1:
         )
 
 with tab2:
-    st.subheader("Agregar fila manual o cambiar SEM de cualquier fila")
+    st.subheader("Agregar fila manual o ajustar datos antes de copiar")
     with st.form("form_manual", clear_on_submit=True):
         c1, c2, c3, c4 = st.columns([0.9, 1.2, 2.6, 1])
-        m_sem = c1.text_input("SEM *", value=sem_factura if "sem_factura" in locals() and sem_factura else "47")
+        m_sem = c1.text_input("SEM *", value=sem_factura if "sem_factura" in locals() and sem_factura else "49")
         m_fec = c2.text_input("Fecha", value=def_fecha)
         m_item = c3.text_input("Ítem / Descripción *")
         m_und = c4.text_input("Unidad", value="und")
@@ -216,7 +215,7 @@ with tab2:
                 fila_m = pd.DataFrame(
                     [
                         {
-                            "SEM": m_sem.strip() or "47",
+                            "SEM": m_sem.strip() or "49",
                             "Fecha": m_fec,
                             "Ítem / Descripción": m_item.strip(),
                             "Unidad de Medida": m_und.strip() or "und",
@@ -257,21 +256,43 @@ with tab2:
         st.rerun()
 
 with tab3:
-    if st.session_state.df_presupuesto.empty:
-        st.info("Primero escanea una factura en la pestaña 1 o agrega filas en la pestaña 2.")
+    df_bandeja = cargar_bandeja_compartida()
+    st.subheader("Bandeja compartida (subido desde el celular / otros envíos)")
+    if df_bandeja.empty:
+        st.info("Aún no hay filas enviadas a la bandeja compartida.")
     else:
+        st.success(f"Hay {len(df_bandeja)} fila(s) en la bandeja compartida listas para ver o traer a tu tabla.")
+        st.dataframe(df_bandeja, use_container_width=True, hide_index=True)
+        col_b1, col_b2 = st.columns(2)
+        if col_b1.button("⬇️ Traer filas de la bandeja a mi tabla actual", type="primary"):
+            comb_b = pd.concat([st.session_state.df_presupuesto, df_bandeja], ignore_index=True)
+            st.session_state.df_presupuesto = agrupar_por_semana(comb_b)
+            st.rerun()
+        if col_b2.button("🧹 Vaciar bandeja compartida"):
+            limpiar_bandeja_compartida()
+            st.rerun()
+
+    st.divider()
+
+    if st.session_state.df_presupuesto.empty:
+        st.info("Escanea una factura en la pestaña 1, agrega filas en la pestaña 2 o trae filas de la bandeja.")
+    else:
+        if st.button("📤 Enviar mis filas actuales a la bandeja compartida"):
+            n_env = guardar_en_bandeja_compartida(st.session_state.df_presupuesto)
+            st.success(f"Se enviaron {n_env} fila(s) a la bandeja compartida.")
+
         df_agrupado = agrupar_por_semana(st.session_state.df_presupuesto)
         semanas_disponibles = ["Todas las semanas (agrupadas)"] + list(
             dict.fromkeys(str(s) for s in df_agrupado["SEM"])
         )
 
         col_f1, col_f2, col_f3 = st.columns([1.5, 1.2, 1.3])
-        filtro_sem = col_f1.selectbox("Filtrar bloque para copiar y pegar", options=semanas_disponibles)
+        filtro_sem = col_f1.selectbox("Semana a copiar", options=semanas_disponibles)
         fila_ini_pegado = col_f2.number_input(
-            "Fila donde pegarás en Excel", min_value=1, max_value=5000, value=9
+            "Fila inicial donde pegarás en Excel", min_value=1, max_value=5000, value=9
         )
         tipo_valores = col_f3.radio(
-            "Pegar en Excel como",
+            "Formato de columnas",
             options=["Fórmulas (=E*F, =G/1.18, =G-S)", "Valores calculados"],
             index=0,
         )
@@ -288,45 +309,9 @@ with tab3:
             incluir_formulas=tipo_valores.startswith("Fórmulas"),
         )
 
-        st.subheader("Tabla lista para seleccionar, copiar y pegar en tu Excel")
-        st.caption(
-            "Selecciona las celdas desde SEM (Col. A) hasta Estado del registro (Col. V), copia y pega directamente en tu Excel."
-        )
+        st.subheader("Tabla lista para copiar y pegar en tu Excel")
         st.dataframe(tabla_copiar, use_container_width=True, hide_index=True)
 
-        st.divider()
-        col_dl1, col_dl2 = st.columns(2)
-        with col_dl1:
-            xlsx_nuevo = generar_excel_presupuesto_descargable(
-                df_filtrado, fila_inicial_excel=int(fila_ini_pegado)
-            )
-            st.download_button(
-                label="📥 Descargar Excel con Fórmulas (.xlsx)",
-                data=xlsx_nuevo,
-                file_name=f"PRESUPUESTO_SEM_{filtro_sem.replace(' ', '_')}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary",
-            )
-
-        with col_dl2:
-            archivo_base = st.file_uploader(
-                "O inyectar directo en tu PRESUPUESTO_LOGISTICA.xlsx", type=["xlsx"]
-            )
-            if archivo_base:
-                raw = archivo_base.getvalue()
-                hojas = listar_hojas_excel(raw)
-                hoja_dest = st.selectbox("Hoja destino", options=hojas)
-                fila_enc_det = detectar_fila_encabezado(raw, hoja_dest)
-                if st.button("⚙️ Insertar en mi Excel", type="primary"):
-                    actualizado = inyectar_en_presupuesto_excel(
-                        plantilla_bytes=raw,
-                        nombre_hoja=hoja_dest,
-                        fila_encabezado=fila_enc_det,
-                        df=df_filtrado,
-                    )
-                    st.download_button(
-                        label="📥 Descargar Excel Actualizado",
-                        data=actualizado,
-                        file_name=f"ACTUALIZADO_{archivo_base.name}",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    )
+        st.subheader("Bloque de texto separado por columnas (copiar con un clic en el ícono de la esquina)")
+        texto_tsv = dataframe_a_tsv_copiar(tabla_copiar, incluir_encabezados=False)
+        st.code(texto_tsv, language="tsv")
