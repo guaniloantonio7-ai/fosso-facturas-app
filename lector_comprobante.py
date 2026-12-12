@@ -13,22 +13,35 @@ MODELOS_CANDIDATOS = [
     "gemini-2.0-flash",
 ]
 
-PALABRAS_EXONERADO = [
-    "PESCADO", "PEZ", "MERLUZA", "BONITO", "JUREL", "CABALLA", "TILAPIA", "TRUCHA", "ATUN FRESCO",
-    "CAMARON", "LANGOSTINO", "CANGREJO", "CONCHA", "CHORO", "PULPO", "CALAMAR", "POTA", "MARISCO",
-    "LECHE CRUDA",
+RUBROS_PERMITIDOS = [
+    "Aceite",
+    "Alimentos tercerizados",
+    "Cárnicos aves",
+    "Delivery",
+    "Embutidos y quesos",
+    "EPPs y Uniformes",
+    "Gas de cocina",
+    "Gastos para festividad",
+    "Insumos menores",
+    "Kiosko",
+    "Panadería",
+    "Plásticos / Envases",
+    "Productos de Limpieza",
+    "Servicios por terceros",
+    "Utensilios de cocina",
+    "Verduras y frutas",
+]
+
+PALABRAS_FRUTAS_VERDURAS = [
     "PAPA", "PAPAS", "CAMOTE", "YUCA", "OLLUCO", "MASHUA", "OCA",
     "TOMATE", "CEBOLLA", "AJO", "AJOS", "PORO", "PUERRO", "COL", "COLIFLOR", "BROCOLI",
     "LECHUGA", "ESCAROLA", "ZANAHORIA", "NABO", "RABANO", "PEPINO", "ARVEJA", "FREJOL", "FRIJOL",
     "LENTEJA", "GARBANZO", "HABA", "HABAS", "ALCACHOFA", "ESPARRAGO", "BERENJENA", "APIO",
     "CHAMPIÑON", "SETA", "AJI", "PIMIENTO", "ESPINACA", "ACEITUNA",
-    "PLATANO", "BANANA", "PINA", "PALTA", "MANGO", "NARANJA", "MANDARINA", "LIMON", "LIMA",
+    "PLATANO", "BANANA", "PINA", "PIÑA", "PALTA", "MANGO", "NARANJA", "MANDARINA", "LIMON", "LIMA",
     "UVA", "MELON", "SANDIA", "PAPAYA", "MANZANA", "PERA", "MEMBRILLO", "DURAZNO", "CIRUELA",
-    "FRESA", "FRAMBUESA", "ARANDANO", "KION", "JENGIBRE", "CURCUMA", "PALILLO", "OREGANO", "ACHIOTE",
-]
-
-PALABRAS_NO_EXONERADO = [
-    "ARROZ", "MAIZ AMARILLO", "CONSERVA", "ENLATADO", "HARINA DE PESCADO", "ACEITE DE PESCADO",
+    "FRESA", "FRAMBUESA", "ARANDANO", "KION", "JENGIBRE", "CURCUMA", "PALILLO", "OREGANO",
+    "FRUTA", "FRUTAS", "VERDURA", "VERDURAS", "HORTALIZA", "HORTALIZAS",
 ]
 
 RUBROS_REGLAS = [
@@ -37,12 +50,7 @@ RUBROS_REGLAS = [
     ("Cárnicos aves", ["POLLO", "GALLINA", "PAVO", "ALAS", "PECHUGA", "PIERNA", "MENUDENCIA", "CARNICO", "CARNICOS"]),
     ("Embutidos y quesos", ["EMBUTIDO", "JAMON", "JAMONADA", "HOT DOG", "SALCHICHA", "CHORIZO", "QUESO", "QUESILLO"]),
     ("Panadería", ["PAN", "PANETON", "BIZCOCHO", "TOSTADA", "KEKE", "QUEQUE", "CROISSANT", "MASA"]),
-    ("Verduras y frutas", [
-        "PAPA", "TOMATE", "CEBOLLA", "ZANAHORIA", "LIMON", "LIMA", "PLATANO", "BANANA",
-        "NARANJA", "MANDARINA", "MANZANA", "PERA", "PAPAYA", "PIÑA", "PALTA", "MANGO",
-        "UVA", "MELON", "SANDIA", "FRESA", "LECHUGA", "APIO", "AJO", "CAMOTE", "YUCA",
-        "COL", "COLIFLOR", "BROCOLI", "PEPINO", "ESPINACA", "KION", "ALCACHOFA", "ESPARRAGO",
-    ]),
+    ("Verduras y frutas", PALABRAS_FRUTAS_VERDURAS),
     ("Productos de Limpieza", [
         "LEJIA", "DETERGENTE", "JABON", "DESINFECTANTE", "LIMPIADOR", "SUAVIZANTE",
         "ESPONJA", "ESCOBA", "TRAPEADOR", "RECOGEDOR", "BOLSAS BASURA", "PAPEL HIGIENICO",
@@ -68,7 +76,7 @@ RUBROS_REGLAS = [
 ]
 
 PROMPT_EXTRACCION = """
-Eres un auditor contable y logístico experto en comprobantes de pago peruanos (Facturas Electrónicas, Boletas de Venta, Tickets de supermercado como Makro, Metro, Plaza Vea, distribuidoras y mercados) y en el Apéndice I del TUO de la Ley del IGV (operaciones exoneradas).
+Eres un auditor contable y logístico experto en comprobantes de pago peruanos (Facturas Electrónicas, Boletas de Venta, Tickets de supermercado como Makro, Metro, Plaza Vea, distribuidoras y mercados).
 
 Analiza la imagen con máxima precisión y extrae TODOS los datos en formato JSON válido, sin texto adicional ni bloques markdown.
 
@@ -88,7 +96,9 @@ REGLAS ESTRICTAS DE EXTRACCIÓN:
    - precio_unitario_original: Precio unitario ANTES de descuentos.
    - descuento_total_linea: Monto total descontado en esa línea (en positivo, ej. 1.20; si no hay descuento, pon 0.0).
    - subtotal_final_linea: Importe neto final de esa línea DESPUÉS de aplicar el descuento.
-   - es_exonerado_igv: true si el insumo corresponde a bienes exonerados según el Apéndice I del TUO del IGV (como pescados, mariscos/crustáceos/moluscos frescos o refrigerados, papas/hortalizas/verduras/frutas frescas o secas listadas en Apéndice I, leche cruda entera, etc., excluyendo arroz o maíz amarillo duro); false en caso contrario.
+   - rubro_sugerido: Analiza el insumo y elige EXCLUSIVAMENTE uno de estos rubros exactos:
+     "Aceite", "Alimentos tercerizados", "Cárnicos aves", "Delivery", "Embutidos y quesos", "EPPs y Uniformes", "Gas de cocina", "Gastos para festividad", "Insumos menores", "Kiosko", "Panadería", "Plásticos / Envases", "Productos de Limpieza", "Servicios por terceros", "Utensilios de cocina", "Verduras y frutas".
+   - es_fruta_o_verdura: true ÚNICAMENTE si el insumo es una fruta o verdura/hortaliza (ningún otro insumo más: ni carnes, ni pescados, ni abarrotes, ni lácteos, ni limpieza). Si no es fruta ni verdura, pon false.
    - confianza_lectura: "OK" si los números son claros y cuadran, "INCOMPLETO" si hay arrugas, reflejos, cortes o tinta tenue.
 
 3. Regla especial para tickets con descuentos debajo del producto:
@@ -104,13 +114,14 @@ Devuelve EXACTAMENTE esta estructura JSON:
   "observaciones_ia": "",
   "items": [
     {
-      "descripcion": "PESCADO BONITO FRESCO",
-      "cantidad": 5.0,
+      "descripcion": "TOMATE ITALIANO",
+      "cantidad": 10.0,
       "unidad": "KG",
-      "precio_unitario_original": 12.00,
+      "precio_unitario_original": 3.50,
       "descuento_total_linea": 0.0,
-      "subtotal_final_linea": 60.00,
-      "es_exonerado_igv": true,
+      "subtotal_final_linea": 35.00,
+      "rubro_sugerido": "Verduras y frutas",
+      "es_fruta_o_verdura": true,
       "confianza_lectura": "OK"
     }
   ]
@@ -124,21 +135,35 @@ def _norm(txt: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
-def detectar_exonerado_apendice_i(descripcion: str, flag_ia: bool = False) -> bool:
-    n = _norm(descripcion)
-    if any(p in n for p in PALABRAS_NO_EXONERADO):
-        return False
-    if flag_ia:
+def _validar_rubro_permitido(rubro_ia: str) -> str:
+    if not rubro_ia:
+        return ""
+    rubro_limpio = str(rubro_ia).strip()
+    for oficial in RUBROS_PERMITIDOS:
+        if _norm(oficial) == _norm(rubro_limpio):
+            return oficial
+    return ""
+
+
+def detectar_exonerado_fruta_verdura(descripcion: str, rubro_ia: str = "", flag_ia: bool = False) -> bool:
+    """Solo frutas y verduras se consideran exoneradas de IGV."""
+    if _norm(rubro_ia) == _norm("Verduras y frutas"):
         return True
-    return any(p in n for p in PALABRAS_EXONERADO)
+    n = _norm(descripcion)
+    if any(p in n for p in PALABRAS_FRUTAS_VERDURAS):
+        return True
+    return bool(flag_ia)
 
 
-def asignar_centro_costo_y_rubro(fundo: str, descripcion: str) -> tuple[str, str]:
+def asignar_centro_costo_y_rubro(fundo: str, descripcion: str, rubro_ia: str = "") -> tuple[str, str]:
     fundo_limpio = re.sub(r"\s+", " ", str(fundo or "").strip().upper())
-    desc_norm = _norm(descripcion)
-
     centro_costo = f"CC - {fundo_limpio}" if fundo_limpio else ""
 
+    rubro_validado = _validar_rubro_permitido(rubro_ia)
+    if rubro_validado:
+        return centro_costo, rubro_validado
+
+    desc_norm = _norm(descripcion)
     rubro_detectado = "Insumos menores"
     for nombre_rubro, palabras in RUBROS_REGLAS:
         if any(p.strip().upper() in desc_norm for p in palabras):
@@ -223,8 +248,12 @@ def extraer_datos_factura(
 
     items = data.get("items", []) or []
     for it in items:
-        it["es_exonerado_igv"] = detectar_exonerado_apendice_i(
-            it.get("descripcion", ""), bool(it.get("es_exonerado_igv", False))
+        desc_item = it.get("descripcion", "")
+        rubro_ia = it.get("rubro_sugerido", "")
+        _, rubro_final = asignar_centro_costo_y_rubro("", desc_item, rubro_ia)
+        it["rubro_asignado"] = rubro_final
+        it["es_exonerado_igv"] = detectar_exonerado_fruta_verdura(
+            desc_item, rubro_final, bool(it.get("es_fruta_o_verdura", False))
         )
 
     data["archivo_origen"] = nombre_archivo
