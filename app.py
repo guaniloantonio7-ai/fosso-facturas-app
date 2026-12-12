@@ -3,7 +3,7 @@ import pandas as pd
 import openpyxl
 import streamlit as st
 
-from lector_comprobante import extraer_datos_factura
+from lector_comprobante import MODELOS_CANDIDATOS, extraer_datos_factura
 from mapeador_excel import (
     consolidar_items,
     detectar_columnas_hoja,
@@ -32,7 +32,6 @@ COLUMNAS_BASE = [
     "Estado",
 ]
 
-# Inicializar estado de sesión (aislado por cada usuario que abra la app)
 if "registros_df" not in st.session_state:
     st.session_state.registros_df = pd.DataFrame(columns=COLUMNAS_BASE)
 if "resumen_comprobantes" not in st.session_state:
@@ -42,12 +41,16 @@ if "archivos_procesados" not in st.session_state:
 
 
 def obtener_api_key() -> str:
-    if "GEMINI_API_KEY" in st.secrets:
-        return st.secrets["GEMINI_API_KEY"]
-    return os.environ.get("GEMINI_API_KEY", "")
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            valor = str(st.secrets["GEMINI_API_KEY"]).strip()
+            if valor:
+                return valor
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
-# --- BARRA LATERAL: CONFIGURACIÓN DE SESIÓN ---
 with st.sidebar:
     st.title("🧾 Facturas FOSSO")
     st.caption("Herramienta independiente de extracción y carga logística")
@@ -59,6 +62,13 @@ with st.sidebar:
     else:
         st.success("Motor IA conectado")
         api_key_final = api_key_config
+
+    modelo_sel = st.selectbox(
+        "Modelo IA principal",
+        options=MODELOS_CANDIDATOS,
+        index=0,
+        help="Si el modelo principal no está disponible, se prueban los respaldos automáticamente.",
+    )
 
     st.divider()
     operacion = st.text_input("Operación / Unidad", value="OPERACIÓN GENERAL")
@@ -87,9 +97,6 @@ tab_fotos, tab_manual, tab_excel = st.tabs(
     ]
 )
 
-# ==============================================================================
-# PESTAÑA 1: CARGA Y EXTRACCIÓN POR FOTO
-# ==============================================================================
 with tab_fotos:
     st.markdown(
         "Sube fotos nítidas de tus facturas, boletas o tickets. El sistema optimiza contraste y resolución automáticamente."
@@ -106,7 +113,9 @@ with tab_fotos:
         with col_btn:
             procesar = st.button("🔍 Extraer datos de fotos", type="primary", use_container_width=True)
         with col_info:
-            st.info(f"{len(fotos)} imagen(es) lista(s). Si alguna factura está borrosa, podrás completarla en la pestaña 2.")
+            st.info(
+                f"{len(fotos)} imagen(es) lista(s). Si alguna factura está borrosa, podrás completarla en la pestaña 2."
+            )
 
         if procesar:
             if not api_key_final:
@@ -128,6 +137,7 @@ with tab_fotos:
                                 api_key=api_key_final,
                                 file_bytes=foto.getvalue(),
                                 nombre_archivo=foto.name,
+                                modelo_preferido=modelo_sel,
                             )
 
                         st.session_state.archivos_procesados.add(id_unico)
@@ -141,10 +151,11 @@ with tab_fotos:
                                 "Suma Ítems": resultado.get("suma_calculada_items", 0.0),
                                 "Diferencia": resultado.get("diferencia_total", 0.0),
                                 "Cuadra": "✅ Sí" if resultado.get("cuadra_exacto") else "⚠️ Revisar",
+                                "Modelo": resultado.get("modelo_usado", ""),
                             }
                         )
 
-                        for item in resultado.get("items", []):
+                        for item in resultado.get("items", []) or []:
                             nuevas_filas.append(
                                 {
                                     "N° Comprobante": resultado.get("numero_comprobante", ""),
@@ -161,7 +172,9 @@ with tab_fotos:
                                 }
                             )
                     except Exception as e:
-                        st.error(f"Error leyendo {foto.name}: {e}. Puedes ingresarla manualmente en la pestaña 2.")
+                        st.error(
+                            f"Error leyendo {foto.name}: {e}. Puedes ingresarla manualmente en la pestaña 2."
+                        )
 
                     progreso.progress((idx + 1) / len(fotos))
 
@@ -170,15 +183,18 @@ with tab_fotos:
                     st.session_state.registros_df = pd.concat(
                         [st.session_state.registros_df, df_nuevo], ignore_index=True
                     )
-                    st.success(f"Se agregaron {len(nuevas_filas)} ítems. Pasa a la pestaña 2 para revisar o completar.")
+                    st.success(
+                        f"Se agregaron {len(nuevas_filas)} ítems. Pasa a la pestaña 2 para revisar o completar."
+                    )
 
     if st.session_state.resumen_comprobantes:
         st.subheader("Control de cuadre por comprobante")
-        st.dataframe(pd.DataFrame(st.session_state.resumen_comprobantes), use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(st.session_state.resumen_comprobantes),
+            use_container_width=True,
+            hide_index=True,
+        )
 
-# ==============================================================================
-# PESTAÑA 2: REVISIÓN Y LLENADO MANUAL
-# ==============================================================================
 with tab_manual:
     st.subheader("Agregar comprobante o ítem de forma manual")
     st.caption("Úsalo cuando una factura esté borrosa, rota o quieras registrar un gasto directo sin foto.")
@@ -227,7 +243,9 @@ with tab_manual:
 
     st.divider()
     st.subheader("Tabla editable de ítems cargados")
-    st.caption("Haz doble clic en cualquier celda para corregir cantidades, precios o nombres. También puedes agregar o borrar filas.")
+    st.caption(
+        "Haz doble clic en cualquier celda para corregir cantidades, precios o nombres. También puedes agregar o borrar filas."
+    )
 
     df_editado = st.data_editor(
         st.session_state.registros_df,
@@ -248,17 +266,20 @@ with tab_manual:
         st.rerun()
 
     if not st.session_state.registros_df.empty:
-        total_acumulado = pd.to_numeric(st.session_state.registros_df["Total Final"], errors="coerce").sum()
+        total_acumulado = pd.to_numeric(
+            st.session_state.registros_df["Total Final"], errors="coerce"
+        ).sum()
         st.metric("Total Acumulado en Sesión", f"S/ {total_acumulado:,.2f}")
 
-# ==============================================================================
-# PESTAÑA 3: EXPORTAR O INYECTAR EN EXCEL DE ESTRUCTURA VARIABLE
-# ==============================================================================
 with tab_excel:
     if st.session_state.registros_df.empty:
-        st.info("Aún no hay ítems cargados. Sube fotos en la pestaña 1 o agrégalos manualmente en la pestaña 2.")
+        st.info(
+            "Aún no hay ítems cargados. Sube fotos en la pestaña 1 o agrégalos manualmente en la pestaña 2."
+        )
     else:
-        df_final = consolidar_items(st.session_state.registros_df, agrupar_repetidos=agrupar_duplicados)
+        df_final = consolidar_items(
+            st.session_state.registros_df, agrupar_repetidos=agrupar_duplicados
+        )
 
         st.subheader("Opción A: Descargar Excel Consolidado o Copiar Columnas")
         excel_limpio = generar_excel_descargable(df_final, operacion=operacion, semana=semana)
@@ -303,9 +324,13 @@ with tab_excel:
 
             fila_det, mapeo_det = detectar_columnas_hoja(bytes_destino, hoja_sel)
 
-            st.markdown("**Configuración de columnas para este archivo:** (Ajusta si alguna columna tiene otro nombre)")
+            st.markdown(
+                "**Configuración de columnas para este archivo:** (Ajusta si alguna columna tiene otro nombre)"
+            )
             c_f, c_m = st.columns([1, 2])
-            fila_enc = c_f.number_input("Fila donde están los encabezados", min_value=1, max_value=100, value=fila_det)
+            fila_enc = c_f.number_input(
+                "Fila donde están los encabezados", min_value=1, max_value=100, value=fila_det
+            )
             modo_carga = c_m.radio(
                 "¿Cómo quieres insertar los datos?",
                 options=["anexar_al_final", "actualizar_por_nombre"],
@@ -316,7 +341,9 @@ with tab_excel:
                 ),
             )
 
-            letras_disponibles = ["(No usar)"] + [openpyxl.utils.get_column_letter(i) for i in range(1, 27)]
+            letras_disponibles = ["(No usar)"] + [
+                openpyxl.utils.get_column_letter(i) for i in range(1, 27)
+            ]
 
             def letra_inicial(campo: str) -> int:
                 col_num = mapeo_det.get(campo)
@@ -325,15 +352,29 @@ with tab_excel:
                 return 0
 
             col1, col2, col3, col4 = st.columns(4)
-            sel_desc = col1.selectbox("Col. Producto / Descripción", letras_disponibles, index=letra_inicial("descripcion"))
-            sel_cant = col2.selectbox("Col. Cantidad", letras_disponibles, index=letra_inicial("cantidad"))
-            sel_pu = col3.selectbox("Col. Precio Unitario", letras_disponibles, index=letra_inicial("precio_unit"))
-            sel_tot = col4.selectbox("Col. Total Final", letras_disponibles, index=letra_inicial("total"))
+            sel_desc = col1.selectbox(
+                "Col. Producto / Descripción", letras_disponibles, index=letra_inicial("descripcion")
+            )
+            sel_cant = col2.selectbox(
+                "Col. Cantidad", letras_disponibles, index=letra_inicial("cantidad")
+            )
+            sel_pu = col3.selectbox(
+                "Col. Precio Unitario", letras_disponibles, index=letra_inicial("precio_unit")
+            )
+            sel_tot = col4.selectbox(
+                "Col. Total Final", letras_disponibles, index=letra_inicial("total")
+            )
 
             col5, col6, col7 = st.columns(3)
-            sel_und = col5.selectbox("Col. Unidad", letras_disponibles, index=letra_inicial("unidad"))
-            sel_dcto = col6.selectbox("Col. Descuento", letras_disponibles, index=letra_inicial("descuento"))
-            sel_obs = col7.selectbox("Col. Observación / N° Factura", letras_disponibles, index=letra_inicial("observacion"))
+            sel_und = col5.selectbox(
+                "Col. Unidad", letras_disponibles, index=letra_inicial("unidad")
+            )
+            sel_dcto = col6.selectbox(
+                "Col. Descuento", letras_disponibles, index=letra_inicial("descuento")
+            )
+            sel_obs = col7.selectbox(
+                "Col. Observación / N° Factura", letras_disponibles, index=letra_inicial("observacion")
+            )
 
             def a_indice(letra: str):
                 return None if letra == "(No usar)" else openpyxl.utils.column_index_from_string(letra)
