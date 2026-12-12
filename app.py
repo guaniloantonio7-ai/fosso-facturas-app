@@ -1,7 +1,7 @@
 import json
 import os
-import urllib.request
 import pandas as pd
+import requests
 import streamlit as st
 
 from lector_comprobante import MODELOS_CANDIDATOS, extraer_datos_factura
@@ -40,21 +40,41 @@ def obtener_webhook_url() -> str:
     return os.environ.get("WEBHOOK_SHEETS_URL", "").strip()
 
 
+def _extraer_json_de_respuesta(texto: str) -> dict:
+    limpio = (texto or "").strip()
+    if not limpio:
+        raise RuntimeError("Google Apps Script respondió vacío.")
+    inicio = limpio.find("{")
+    fin = limpio.rfind("}")
+    if inicio == -1 or fin == -1:
+        raise RuntimeError(
+            "Google Apps Script devolvió HTML en lugar de JSON. "
+            "Revisa en Apps Script: Implementar -> Administrar implementaciones -> Editar -> "
+            "Quién tiene acceso: 'Cualquier usuario' -> Nueva versión."
+        )
+    return json.loads(limpio[inicio : fin + 1])
+
+
 def enviar_a_sheets(url: str, df_filas: pd.DataFrame) -> int:
-    payload = json.dumps({"items": df_filas.to_dict(orient="records")}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return int(data.get("insertados", len(df_filas)))
+    payload = {"items": df_filas.to_dict(orient="records")}
+    resp = requests.post(url, json=payload, timeout=30, allow_redirects=True)
+    resp.raise_for_status()
+    data = _extraer_json_de_respuesta(resp.text)
+    if not data.get("ok", False):
+        raise RuntimeError(data.get("error", "Error desconocido al guardar en Google Sheets."))
+    return int(data.get("insertados", len(df_filas)))
 
 
 def leer_desde_sheets(url: str) -> pd.DataFrame:
-    with urllib.request.urlopen(url, timeout=25) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        filas = data.get("filas", [])
-        if not filas:
-            return pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
-        return agrupar_por_semana(pd.DataFrame(filas))
+    resp = requests.get(url, timeout=30, allow_redirects=True)
+    resp.raise_for_status()
+    data = _extraer_json_de_respuesta(resp.text)
+    if not data.get("ok", False):
+        raise RuntimeError(data.get("error", "Error desconocido al leer Google Sheets."))
+    filas = data.get("filas", [])
+    if not filas:
+        return pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
+    return agrupar_por_semana(pd.DataFrame(filas))
 
 
 with st.sidebar:
@@ -64,11 +84,9 @@ with st.sidebar:
     modelo_sel = st.selectbox("Modelo IA", options=MODELOS_CANDIDATOS, index=0)
 
     st.divider()
-    def_fecha = st.text_input("Fecha (DD/MM/YYYY)", value="")
+    def_fecha = st.text_input("Fecha por defecto (DD/MM/YYYY)", value="")
     def_pago = st.text_input("Método de Pago", value="CAJA CHICA")
-    def_cc = st.text_input("Centro de Costo", value="")
     def_eerr = st.text_input("Clasificación para EERR", value="Costo de Ventas - Materia prima")
-    def_rubro = st.text_input("Rubro", value="")
     def_igv = st.selectbox(
         "Tratamiento IGV por defecto",
         ["Gravado (con crédito fiscal)", "EXONERADO", "Sin crédito fiscal (boleta / ticket)"],
@@ -81,15 +99,16 @@ st.header("CONTROL DE GASTOS MENSUALES — INSUMOS LOGÍSTICA")
 tab_scan, tab_pc = st.tabs(["1️⃣ Escanear 1 Factura", "2️⃣ Ver en PC y Copiar para Excel"])
 
 with tab_scan:
-    c_sem, c_fundo, c_btn_limpiar = st.columns([1.2, 1.8, 1.2])
-    sem_manual = c_sem.text_input("SEMANA (manual) *", value="49").strip()
-    fundo_manual = c_fundo.text_input("FUNDO (manual) *", value="").strip()
-    with c_btn_limpiar:
-        st.write("")
-        if st.button("🆕 Nueva factura (liberar espacio)", use_container_width=True):
-            st.session_state.df_ultima_factura = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
-            st.session_state.uploader_seq += 1
-            st.rerun()
+    c1, c2, c3, c4 = st.columns([1, 1.3, 1.3, 1.5])
+    sem_manual = c1.text_input("SEMANA *", value="49").strip()
+    fundo_manual = c2.text_input("FUNDO *", value="").strip()
+    cc_manual = c3.text_input("Centro de Costo *", value="").strip()
+    rubro_manual = c4.text_input("Rubro *", value="").strip()
+
+    if st.button("🆕 Nueva factura (liberar espacio)"):
+        st.session_state.df_ultima_factura = pd.DataFrame(columns=COLUMNAS_PRESUPUESTO)
+        st.session_state.uploader_seq += 1
+        st.rerun()
 
     foto = st.file_uploader(
         "Sube la foto de la factura (una factura a la vez)",
@@ -102,9 +121,9 @@ with tab_scan:
         if not api_key:
             st.error("Falta la API Key de Gemini.")
         elif not sem_manual:
-            st.warning("Coloca la SEMANA de manera manual.")
+            st.warning("Coloca la SEMANA.")
         elif not fundo_manual:
-            st.warning("Coloca el FUNDO de manera manual.")
+            st.warning("Coloca el FUNDO.")
         else:
             res = extraer_datos_factura(
                 api_key=api_key,
@@ -125,8 +144,15 @@ with tab_scan:
                 if neto <= 0 and cant > 0:
                     neto = round(cant * pu_orig - desc, 2)
                 pu_neto = round(neto / cant, 4) if cant > 0 else pu_orig
+                total_calc = round(cant * pu_neto, 2)
 
-                tratamiento_item = "EXONERADO" if it.get("es_exonerado_igv") else def_igv
+                es_exo = bool(it.get("es_exonerado_igv"))
+                tratamiento_item = "EXONERADO" if es_exo else def_igv
+                sin_igv_calc = (
+                    total_calc
+                    if tratamiento_item in ("EXONERADO", "Sin crédito fiscal (boleta / ticket)")
+                    else round(total_calc / 1.18, 2)
+                )
                 obs_descuento = f"Dscto {desc:.2f}" if desc > 0 else ""
 
                 filas_factura.append(
@@ -137,20 +163,20 @@ with tab_scan:
                         "Unidad de Medida": it.get("unidad", "und"),
                         "Cantidad": cant,
                         "Precio Unitario (S/)": pu_neto,
-                        "Total (S/)": "",
+                        "Total (S/)": total_calc,
                         "Método de Pago": def_pago,
                         "N° Factura / Comprobante": comp_num,
                         "Proveedor": prov,
-                        "Centro de Costo": def_cc,
+                        "Centro de Costo": cc_manual,
                         "Clasificación para EERR": def_eerr,
-                        "Rubro": def_rubro,
+                        "Rubro": rubro_manual,
                         "Tratamiento IGV": tratamiento_item,
-                        "Monto EERR sin IGV (S/)": "",
+                        "Monto EERR sin IGV (S/)": sin_igv_calc,
                         "Afecto a Detracción": def_detr,
                         "Concepto Detracción": "",
                         "% Detracción": "",
                         "Importe Detracción (S/)": 0.0,
-                        "Neto a Pagar Proveedor (S/)": "",
+                        "Neto a Pagar Proveedor (S/)": total_calc,
                         "Observaciones": obs_descuento,
                         "Estado del registro": it.get("confianza_lectura", "OK"),
                     }
@@ -185,13 +211,19 @@ with tab_scan:
             st.success("Factura actualizada y agrupada en su semana.")
 
         if webhook_url and col_b.button("📤 Enviar esta factura a la bandeja compartida"):
-            n_ok = enviar_a_sheets(webhook_url, edit_fac)
-            st.success(f"Se enviaron {n_ok} insumos a la bandeja compartida.")
+            try:
+                n_ok = enviar_a_sheets(webhook_url, edit_fac)
+                st.success(f"Se enviaron {n_ok} insumos a la bandeja compartida.")
+            except Exception as exc:
+                st.error(f"No se pudo enviar a Google Sheets: {exc}")
 
 with tab_pc:
     if webhook_url and st.button("🔄 Actualizar desde bandeja compartida (ver lo subido desde el celular)", type="primary"):
-        st.session_state.df_insumos = leer_desde_sheets(webhook_url)
-        st.rerun()
+        try:
+            st.session_state.df_insumos = leer_desde_sheets(webhook_url)
+            st.rerun()
+        except Exception as exc:
+            st.error(f"No se pudo leer desde Google Sheets: {exc}")
 
     if st.session_state.df_insumos.empty:
         st.info("Aún no hay insumos cargados. Escanea una factura o pulsa 'Actualizar desde bandeja compartida'.")
