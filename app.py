@@ -158,7 +158,9 @@ with tab_scan:
                     else round(total_calc / 1.18, 2)
                 )
                 obs_descuento = f"Dscto {desc:.2f}" if desc > 0 else ""
-                cc_auto, rubro_auto = asignar_centro_costo_y_rubro(fundo_manual, desc_item)
+                cc_auto, rubro_auto = asignar_centro_costo_y_rubro(
+                    fundo_manual, desc_item, it.get("rubro_asignado", "")
+                )
 
                 filas_factura.append(
                     {
